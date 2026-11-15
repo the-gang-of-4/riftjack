@@ -1,9 +1,14 @@
 import type { State } from './state.js';
 
 type Transport = {
-  send: (room: string, eventId: string) => Promise<string>;
+  send: (room: string, eventId: string, key: string) => Promise<string>;
   remove: (room: string, reactionId: string) => Promise<unknown>;
 };
+
+// 👀 on a human message has exactly one meaning: that message has been handed to
+// the model. 🟦 on the bot's reply marks the turn that answered it as complete.
+export const THINKING_KEY = '👀';
+export const COMPLETED_KEY = '🟦';
 
 // One marker in the reply room and, for linked agents, one in their private home.
 export class TurnReaction {
@@ -44,6 +49,21 @@ export class TurnReaction {
     return this.serialize(() => this.clear());
   }
 
+  // Marks a human message as handed to the model. Markers accumulate inside one
+  // turn — a mid-turn correction earns its own 👀 — and are cleared on completion.
+  thinking(room: string, eventId: string, allowed: (room: string) => Promise<boolean>) {
+    const revision = this.revision;
+    return this.serialize(async () => {
+      if (revision !== this.revision || !(await allowed(room))) return;
+      const reactionId = await this.transport.send(room, eventId, THINKING_KEY);
+      if (revision !== this.revision) {
+        try { await this.transport.remove(room, reactionId); } catch { /* a newer turn owns the markers */ }
+        return;
+      }
+      this.state.saveTurnReactions(this.bot, [...this.state.turnReactions(this.bot), { room, eventId: reactionId }]);
+    });
+  }
+
   completed(room: string, eventId: string, allowed: (room: string) => Promise<boolean>) {
     this.rememberReply(room, eventId);
     const revision = this.revision;
@@ -56,7 +76,7 @@ export class TurnReaction {
         if (revision !== this.revision) break;
         if (!(await allowed(target.room))) continue;
         if (revision !== this.revision) break;
-        const reactionId = await this.transport.send(target.room, target.eventId);
+        const reactionId = await this.transport.send(target.room, target.eventId, COMPLETED_KEY);
         // Retain the remote receipt until it is durable or successfully redacted.
         // A failed save must not leave a marker that later turns cannot clear.
         this.unsaved.push({ room: target.room, eventId: reactionId });
