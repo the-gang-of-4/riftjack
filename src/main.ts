@@ -375,6 +375,18 @@ async function main() {
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new PublicError('Invalid Grok worker token file.');
       const workerLinks = linkedAgent ? links : undefined;
       const receipts = new DeliveryReceipts(join(workerDir, 'room-receipts.json'));
+      // The worker sees room ids only; a display name is what the human calls the
+      // room. Cached per room so claiming does not re-read state every message.
+      const roomNames = new Map<string, { name: string | undefined; at: number }>();
+      const roomTitle = async (task: import('./worker-queue.js').WorkerTask) => {
+        const cached = roomNames.get(task.room);
+        if (cached && Date.now() - cached.at < 600_000) return cached.name;
+        const state = await client.getRoomState(task.room);
+        const raw = state.find(e => e.type === 'm.room.name' && e.state_key === '')?.content?.name;
+        const name = typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : undefined;
+        roomNames.set(task.room, { name, at: Date.now() });
+        return name;
+      };
       const workerAllowed = (task: import('./worker-queue.js').WorkerTask) => workerTaskAllowed(task, {
         bot: account.userId, links: workerLinks, state, stopping: () => stopping || restart.pending, allowed: privateRoom,
       });
@@ -414,6 +426,24 @@ async function main() {
             key: context.key, session: task.context!.session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, 'rooms'),
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
+        progress: async (task, text, part) => {
+          if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
+          const relation = task.event.content?.['m.relates_to'];
+          const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
+            ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
+          const parts = replyContent(text, true, false, 'm.text');
+          let eventId: string | undefined;
+          for (const [index, content] of parts.entries()) {
+            const encrypted = await client.crypto.encryptRoomEvent(task.room, 'm.room.message',
+              { ...content, 'm.relates_to': replyRelation(thread, undefined) });
+            // Progress transactions live above the reply's range, so retrying a
+            // progress message cannot collide with the final answer.
+            const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
+              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100 + index)), null, encrypted);
+            eventId = result.event_id as string;
+          }
+          return eventId;
+        },
         receive: task => task.event.content?.file ? media.receive(task.event.content, task.conversation, AbortSignal.timeout(60_000), async () => {
           if (!(await workerAllowed(task))) throw new PublicError('Worker attachment withheld because access or room privacy changed.');
         }) : Promise.resolve(undefined),
@@ -432,6 +462,7 @@ async function main() {
           const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) + '/send/m.room.encrypted/' + encodeURIComponent(transaction), null, encrypted);
           return result.event_id as string;
         },
+        roomTitle,
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,
           () => !queue.list().some(task => ['queued', 'leased', 'replied'].includes(task.status))),
