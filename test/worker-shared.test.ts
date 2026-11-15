@@ -312,6 +312,24 @@ test('claim hands the worker the room display name and survives a failed lookup'
   assert.equal(second.roomName, undefined);
 });
 
+test('the worker marks a message as sent to the model, and only with a known phase', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$mark', 'do it'));
+  const task = (await f.worker.claim())!;
+  await assert.rejects(f.worker.signal(task.id, task.lease!, 'sent_to_model'), /not configured/);
+  const marked: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'signals'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async marked_task => { marked.push(marked_task.event.event_id!); },
+  });
+  t.after(() => service.stop());
+  assert.deepEqual(await service.signal(task.id, task.lease!, 'sent_to_model'),
+    { marked: true, phase: 'sent_to_model', eventId: '$mark' });
+  assert.deepEqual(marked, ['$mark']);
+  await assert.rejects(service.signal(task.id, task.lease!, 'thinking'), /Unknown signal phase/);
+  await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
+});
+
 test('a leased turn posts progress to its own room within a per-task bound', async t => {
   const f = fixture(t);
   await f.inbox.handle(home, event('$work', 'do the work'));
@@ -327,7 +345,7 @@ test('a leased turn posts progress to its own room within a per-task bound', asy
   assert.deepEqual(posted, ['1:step one']);
   await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
-  for (let part = 2; part <= 32; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  for (let part = 2; part <= 120; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
   await assert.rejects(service.progress(task.id, task.lease!, 'one too many'), /limit reached/);
   await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
   assert.equal(f.sent, 0);

@@ -29,7 +29,7 @@ def main():
     initiate.add_argument('task', help='Saved task JSON from the existing conversation; no live lease required')
     initiate.add_argument('--id', required=True, help='Stable request ID; reuse it on retries')
     initiate.add_argument('--text-file', required=True, help='UTF-8 worker note for the background turn')
-    for name in ['status', 'renew', 'release', 'reply', 'attachment', 'rooms', 'pending', 'absorb', 'progress']:
+    for name in ['status', 'renew', 'release', 'reply', 'attachment', 'rooms', 'pending', 'absorb', 'progress', 'signal']:
         cmd = sub.add_parser(name)
         cmd.add_argument('task', help='Task JSON file saved from wait')
         if name == 'reply':
@@ -38,6 +38,7 @@ def main():
         if name == 'attachment': cmd.add_argument('--output', required=True)
         if name == 'absorb': cmd.add_argument('--task-id', required=True, help='Queued task of this conversation to pull into the running turn')
         if name == 'progress': cmd.add_argument('--text-file', required=True, help='UTF-8 intermediate step to post in the room')
+        if name == 'signal': cmd.add_argument('--phase', required=True, help='Lifecycle phase; sent_to_model marks the message with 👀')
         if name == 'rooms':
             cmd.add_argument('--request-file', required=True, help='Room operation JSON; send_files uses local path/name entries')
             cmd.add_argument('--output', help='Save a received attachment here (exclusive create)')
@@ -76,6 +77,7 @@ def main():
         body['files'] = [{'name': Path(p).name, 'data': base64.b64encode(Path(p).read_bytes()).decode()} for p in args.file]
     if args.command == 'absorb': body['task'] = args.task_id
     if args.command == 'progress': body['text'] = Path(args.text_file).read_text(encoding='utf-8')
+    if args.command == 'signal': body['phase'] = args.phase
     if args.command == 'rooms':
         operation = json.loads(Path(args.request_file).read_text())
         if operation.get('action') == 'receive_attachment' and not args.output:
