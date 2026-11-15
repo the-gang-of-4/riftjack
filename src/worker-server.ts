@@ -72,7 +72,7 @@ export class WorkerServer {
         : action === 'rooms' ? await service.rooms(id, body.lease, body.request)
         : action === 'pending' ? await service.pending(id, body.lease)
         : action === 'absorb' ? await service.absorb(id, body.lease, body.task)
-        : action === 'progress' ? await service.progress(id, body.lease, body.text)
+        : action === 'progress' ? await service.progress(id, body.lease, body.text, body.notice)
         : action === 'signal' ? await service.signal(id, body.lease, body.phase)
         : await service.complete(id, body.lease, body);
       send(200, result);

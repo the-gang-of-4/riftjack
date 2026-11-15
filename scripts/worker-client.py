@@ -37,7 +37,9 @@ def main():
             cmd.add_argument('--file', action='append', default=[], help='Attach a local file; repeat up to 10 times')
         if name == 'attachment': cmd.add_argument('--output', required=True)
         if name == 'absorb': cmd.add_argument('--task-id', required=True, help='Queued task of this conversation to pull into the running turn')
-        if name == 'progress': cmd.add_argument('--text-file', required=True, help='UTF-8 intermediate step to post in the room')
+        if name == 'progress':
+            cmd.add_argument('--text-file', required=True, help='UTF-8 intermediate step to post in the room')
+            cmd.add_argument('--notice', action='store_true', help='Send as m.notice: a machine status line, not the agent speaking')
         if name == 'signal': cmd.add_argument('--phase', required=True, help='Lifecycle phase; sent_to_model marks the message with 👀')
         if name == 'rooms':
             cmd.add_argument('--request-file', required=True, help='Room operation JSON; send_files uses local path/name entries')
@@ -76,7 +78,9 @@ def main():
         body['text'] = Path(args.text_file).read_text() if args.text_file else ''
         body['files'] = [{'name': Path(p).name, 'data': base64.b64encode(Path(p).read_bytes()).decode()} for p in args.file]
     if args.command == 'absorb': body['task'] = args.task_id
-    if args.command == 'progress': body['text'] = Path(args.text_file).read_text(encoding='utf-8')
+    if args.command == 'progress':
+        body['text'] = Path(args.text_file).read_text(encoding='utf-8')
+        if args.notice: body['notice'] = True
     if args.command == 'signal': body['phase'] = args.phase
     if args.command == 'rooms':
         operation = json.loads(Path(args.request_file).read_text())

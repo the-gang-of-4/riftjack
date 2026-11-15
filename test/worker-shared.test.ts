@@ -338,14 +338,16 @@ test('a leased turn posts progress to its own room within a per-task bound', asy
   const posted: string[] = [];
   const service = new WorkerService(f.queue, join(f.dir, 'progress'), 100, {
     allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
-    progress: async (_task, text, part) => { posted.push(part + ':' + text); return '$progress' + part; },
+    progress: async (_task, text, part, notice) => { posted.push(part + ':' + text + (notice ? ':notice' : ':text')); return '$progress' + part; },
   });
   t.after(() => service.stop());
   assert.deepEqual(await service.progress(task.id, task.lease!, '  step one  '), { sent: true, part: 1, eventId: '$progress1' });
-  assert.deepEqual(posted, ['1:step one']);
+  await service.progress(task.id, task.lease!, 'status line', true);
+  assert.deepEqual(posted, ['1:step one:text', '2:status line:notice']);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x', 'yes'), /boolean/);
   await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
-  for (let part = 2; part <= 120; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  for (let part = 3; part <= 120; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
   await assert.rejects(service.progress(task.id, task.lease!, 'one too many'), /limit reached/);
   await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
   assert.equal(f.sent, 0);

@@ -17,7 +17,7 @@ export type WorkerTransport = {
   prompted?: () => void;
   roomAllowed?: (task: WorkerTask, room: string) => Promise<boolean>;
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
-  progress?: (task: WorkerTask, text: string, part: number) => Promise<string | void>;
+  progress?: (task: WorkerTask, text: string, part: number, notice: boolean) => Promise<string | void>;
   roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
   signal?: (task: WorkerTask) => Promise<void>;
   report: (error: unknown) => void;
@@ -221,13 +221,16 @@ export class WorkerService {
       conversation: task.conversation, room: task.room, sender: task.event.sender, eventId: task.event.event_id,
       hasAttachment: !!task.event.content?.file, text: task.prompt ?? task.event.content?.body ?? '' };
   }
-  async progress(id: string, lease: string, text: unknown) {
+  // notice=true marks a machine status line rather than something the agent
+  // chose to say, so clients can render the two differently.
+  async progress(id: string, lease: string, text: unknown, notice?: unknown) {
     const task = this.queue.checkLease(id, lease);
     await this.allowed(task);
     if (typeof text !== 'string' || !text.trim() || text.length > 4000) throw new WorkerError(400, 'Supply progress text of 1 to 4000 characters.');
+    if (notice !== undefined && typeof notice !== 'boolean') throw new WorkerError(400, 'The notice flag must be a boolean.');
     if (!this.transport.progress) throw new WorkerError(403, 'Progress messages are not configured.');
     const part = this.queue.progressPart(id, lease);
-    const eventId = await this.transport.progress(task, text.trim(), part);
+    const eventId = await this.transport.progress(task, text.trim(), part, notice === true);
     this.queue.checkLease(id, lease);
     return { sent: true, part, ...(typeof eventId === 'string' && { eventId }) };
   }
