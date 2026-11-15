@@ -109,7 +109,8 @@ export class WorkerQueue {
   progressPart(id: string, lease: string): number {
     const task = this.checkLease(id, lease);
     const part = (task.progressCount ?? 0) + 1;
-    if (part > 32) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    // Enough for one line per step of a long turn plus the worker's own heartbeats.
+    if (part > 120) throw new WorkerError(400, 'Progress message limit reached for this task.');
     task.progressCount = part; this.save(task);
     return part;
   }
