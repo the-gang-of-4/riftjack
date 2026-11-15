@@ -18,6 +18,8 @@ export type WorkerTransport = {
   prompted?: () => void;
   roomAllowed?: (task: WorkerTask, room: string) => Promise<boolean>;
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
+  progress?: (task: WorkerTask, text: string, part: number) => Promise<string | void>;
+  roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
   report: (error: unknown) => void;
 };
 export class WorkerService {
@@ -79,9 +81,14 @@ export class WorkerService {
           task.prompt = this.queue.cachePrompt(task.id, task.lease!, this.transport.prompt(task));
           this.transport.prompted?.();
         }
+        // A room's display name is what the human calls it, while the worker only
+        // ever sees ids; resolve it here (the transport caches) and hand it over.
+        let roomName: string | undefined;
+        try { roomName = await this.transport.roomTitle?.(task); } catch (error) { this.transport.report(error); }
+        this.queue.checkLease(task.id, task.lease!);
         return { id: task.id, room: task.room, type: task.context?.type ?? 'private', agents: task.context?.agents ?? [], conversation: task.conversation, sender: task.event.sender,
           text: task.prompt ?? task.event.content?.body ?? '', hasAttachment: !!task.event.content?.file,
-          lease: task.lease, leaseUntil: task.leaseUntil, attempt: task.attempt };
+          lease: task.lease, leaseUntil: task.leaseUntil, attempt: task.attempt, ...(roomName && { roomName }) };
       } catch (error) {
         // The worker never received this lease. Do not block its next poll
         // until expiry, or overwrite cancellation/a lease issued meanwhile.
@@ -200,6 +207,45 @@ export class WorkerService {
     }
     if (request.action === 'list' || request.action === 'status') await guard();
     return result;
+  }
+  // Queued messages of the leased task's own conversation. Requiring the lease
+  // keeps a running turn from reading rooms it is not working on.
+  async pending(id: string, lease: string) {
+    const parent = this.queue.checkLease(id, lease);
+    await this.allowed(parent);
+    const tasks = [];
+    for (const task of this.queue.pending(parent.conversation)) {
+      // Unlike claim, peek leaves a task alone when its room stopped being
+      // allowed; cancelling it here would drop a message nobody decided to drop.
+      if (task.initiative || !(await this.transport.allowed(task))) continue;
+      tasks.push({ id: task.id, conversation: task.conversation, room: task.room, sender: task.event.sender,
+        created: task.created, eventId: task.event.event_id, hasAttachment: !!task.event.content?.file,
+        text: task.prompt ?? task.event.content?.body ?? '' });
+    }
+    return { conversation: parent.conversation, tasks };
+  }
+  async absorb(id: string, lease: string, target: unknown) {
+    const parent = this.queue.checkLease(id, lease);
+    await this.allowed(parent);
+    if (typeof target !== 'string' || !/^[a-f0-9-]{36}$/.test(target)) throw new WorkerError(400, 'Supply the queued task id to absorb.');
+    const queued = this.queue.get(target);
+    if (queued.initiative) throw new WorkerError(400, 'A worker initiative cannot be absorbed.');
+    if (!(await this.transport.allowed(queued))) throw new WorkerError(403, 'Task access or room privacy changed.');
+    this.queue.checkLease(id, lease);
+    const task = this.queue.absorb(target, parent);
+    return { id: task.id, status: task.status, lease: task.lease, leaseUntil: task.leaseUntil,
+      conversation: task.conversation, room: task.room, sender: task.event.sender, eventId: task.event.event_id,
+      hasAttachment: !!task.event.content?.file, text: task.prompt ?? task.event.content?.body ?? '' };
+  }
+  async progress(id: string, lease: string, text: unknown) {
+    const task = this.queue.checkLease(id, lease);
+    await this.allowed(task);
+    if (typeof text !== 'string' || !text.trim() || text.length > 4000) throw new WorkerError(400, 'Supply progress text of 1 to 4000 characters.');
+    if (!this.transport.progress) throw new WorkerError(403, 'Progress messages are not configured.');
+    const part = this.queue.progressPart(id, lease);
+    const eventId = await this.transport.progress(task, text.trim(), part);
+    this.queue.checkLease(id, lease);
+    return { sent: true, part, ...(typeof eventId === 'string' && { eventId }) };
   }
   async deliver() {
     if (this.delivering || this.stopped) return;
