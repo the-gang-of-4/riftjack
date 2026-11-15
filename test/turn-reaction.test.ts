@@ -29,6 +29,51 @@ test('the next task removes the persisted reaction, including after restart and 
   assert.equal(calls.at(-1), 'send !second:test $next');
 });
 
+test('thinking marks the human message and accumulates until the turn completes', async t => {
+  const { state } = fixture(t); const calls: string[] = [];
+  const reaction = new TurnReaction(state, '@bot:test', {
+    send: async (room, id, key) => { calls.push(`send ${room} ${id} ${key}`); return `$r${calls.length}`; },
+    remove: async (room, id) => { calls.push(`remove ${room} ${id}`); },
+  });
+  await reaction.started();
+  await reaction.thinking('!room:test', '$question', allowed);
+  await reaction.thinking('!room:test', '$correction', allowed);
+  assert.deepEqual(calls, ['send !room:test $question 👀', 'send !room:test $correction 👀']);
+  assert.equal(state.turnReactions('@bot:test').length, 2);
+  // Завершение хода снимает оба маркера и ставит один на собственный ответ.
+  await reaction.completed('!room:test', '$reply', allowed);
+  assert.deepEqual(calls.slice(2), ['remove !room:test $r1', 'remove !room:test $r2', 'send !room:test $reply 🟦']);
+  assert.equal(state.turnReactions('@bot:test').length, 1);
+  await reaction.started();
+  assert.equal(state.turnReactions('@bot:test').length, 0);
+});
+
+test('thinking sends nothing when reactions are not allowed', async t => {
+  const { state } = fixture(t);
+  const reaction = new TurnReaction(state, '@bot:test', {
+    send: async () => { assert.fail('Must not mark an inaccessible room'); }, remove: async () => {},
+  });
+  await reaction.thinking('!room:test', '$question', async () => false);
+  assert.equal(state.turnReactions('@bot:test').length, 0);
+});
+
+test('a turn starting while the 👀 send is in flight retracts it', async t => {
+  const { state } = fixture(t); const removed: string[] = [];
+  let finish!: (id: string) => void, sending!: () => void;
+  const ready = new Promise<void>(resolve => { sending = resolve; });
+  const reaction = new TurnReaction(state, '@bot:test', {
+    send: () => { sending(); return new Promise(resolve => { finish = resolve; }); },
+    remove: async (_room, id) => { removed.push(id); },
+  });
+  const thinking = reaction.thinking('!room:test', '$question', allowed);
+  await ready;
+  const start = reaction.started();
+  finish('$stale');
+  await Promise.all([thinking, start]);
+  assert.deepEqual(removed, ['$stale']);
+  assert.equal(state.turnReactions('@bot:test').length, 0);
+});
+
 test('a task starting during reaction delivery removes it before start resolves', async t => {
   const { state } = fixture(t);
   let finish!: (id: string) => void, sending!: () => void;
