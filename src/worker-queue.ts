@@ -19,6 +19,9 @@ export type WorkerTask = {
   context?: { room: string; type: 'private' | 'shared'; agents: string[]; key: string; session: string; binding: string };
   prompt?: string; roomOperations?: string[];
   initiative?: boolean;
+  // Set when a running turn pulled this message into itself instead of leaving
+  // it for a separate turn; such a task is closed with a silent NO_REPLY.
+  absorbed?: boolean; progressCount?: number;
 };
 
 // One database per bot; only the connector opens it. A committed enqueue precedes
@@ -82,6 +85,28 @@ export class WorkerQueue {
     const task = this.checkLease(id, lease);
     if (task.prompt === undefined) { task.prompt = prompt; this.save(task); }
     return task.prompt;
+  }
+  // Queued messages, readable while another task holds the lease, so a running
+  // turn can pull a correction into itself instead of answering it separately.
+  pending(conversation?: string): WorkerTask[] {
+    return this.list('queued').filter(task => !conversation || task.conversation === conversation);
+  }
+  absorb(id: string, parent: WorkerTask): WorkerTask {
+    const task = this.get(id);
+    if (task.id === parent.id) throw new WorkerError(400, 'A task cannot absorb itself.');
+    if (task.status !== 'queued') throw new WorkerError(409, 'Only a queued task can be absorbed into the running turn.');
+    // The absorbed task shares the running turn's lease, so it cannot be claimed
+    // separately; if that lease lapses, both return to the queue together.
+    task.status = 'leased'; task.lease = parent.lease; task.leaseUntil = parent.leaseUntil;
+    task.attempt++; task.absorbed = true; this.save(task);
+    return task;
+  }
+  progressPart(id: string, lease: string): number {
+    const task = this.checkLease(id, lease);
+    const part = (task.progressCount ?? 0) + 1;
+    if (part > 32) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    task.progressCount = part; this.save(task);
+    return part;
   }
   hasEvent(eventId: string) { return !!this.db.prepare('SELECT id FROM jobs WHERE event_id = ?').get(eventId); }
   candidate(): WorkerTask | undefined {

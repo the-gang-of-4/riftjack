@@ -266,3 +266,69 @@ test('cross-room attachment bytes are withheld if target access changes after do
   t.after(() => service.stop());
   await assert.rejects(service.rooms(task.id, task.lease!, { action: 'receive_attachment', room, event_id: '$image' }), /destination access/);
 });
+
+test('a running turn pulls a queued correction of its own conversation into itself', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$first', 'first question'));
+  const task = (await f.worker.claim())!;
+  await f.inbox.handle(home, event('$correction', 'no, take approach X'));
+  // The correction stays queued instead of being served while the lease is live.
+  assert.equal(await f.worker.claim(), null);
+  const listed = (await f.worker.pending(task.id, task.lease!)).tasks;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].eventId, '$correction'); assert.match(listed[0].text, /approach X/);
+  const absorbed = await f.worker.absorb(task.id, task.lease!, listed[0].id);
+  assert.equal(absorbed.status, 'leased'); assert.equal(absorbed.lease, task.lease);
+  assert.equal(absorbed.eventId, '$correction'); assert.match(absorbed.text, /approach X/);
+  assert.equal((await f.worker.pending(task.id, task.lease!)).tasks.length, 0);
+  // The turn that absorbed it answers for both, so its own reply stays silent.
+  await f.worker.complete(absorbed.id, absorbed.lease!, { text: 'NO_REPLY' });
+  while (f.worker.busy) await new Promise(r => setTimeout(r, 1));
+  const stored = f.queue.get(absorbed.id);
+  assert.equal(stored.status, 'delivered'); assert.equal(f.sent, 0);
+  assert.deepEqual(await prepareWorkerReply(stored, bot, f.links, { authorize: async () => {},
+    file: async () => assert.fail(), encrypt: async () => assert.fail() }), []);
+  await assert.rejects(f.worker.pending(task.id, 'stale'), /Lease expired/);
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, task.id), /cannot absorb itself/);
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, 'not-a-task'), /queued task id/);
+});
+
+test('claim hands the worker the room display name and survives a failed lookup', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$named', 'first'));
+  const base = { allowed: async () => true, receive: async () => undefined, prepare: async () => [],
+    send: async () => {}, report: () => {} };
+  const named = new WorkerService(f.queue, join(f.dir, 'titles-a'), 100,
+    { ...base, roomTitle: async task => task.room === home ? 'Vdd3d' : undefined });
+  const broken = new WorkerService(f.queue, join(f.dir, 'titles-b'), 100,
+    { ...base, roomTitle: async () => { throw new Error('room state unavailable'); } });
+  t.after(() => { named.stop(); broken.stop(); });
+  const first = (await named.claim())!;
+  assert.equal(first.roomName, 'Vdd3d');
+  await named.release(first.id, first.lease!);
+  // Название — удобство, а не условие работы: сбой поиска не роняет выдачу задачи.
+  const second = (await broken.claim())!;
+  assert.equal(second.id, first.id);
+  assert.equal(second.roomName, undefined);
+});
+
+test('a leased turn posts progress to its own room within a per-task bound', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$work', 'do the work'));
+  const task = (await f.worker.claim())!;
+  await assert.rejects(f.worker.progress(task.id, task.lease!, 'step one'), /not configured/);
+  const posted: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'progress'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    progress: async (_task, text, part) => { posted.push(part + ':' + text); return '$progress' + part; },
+  });
+  t.after(() => service.stop());
+  assert.deepEqual(await service.progress(task.id, task.lease!, '  step one  '), { sent: true, part: 1, eventId: '$progress1' });
+  assert.deepEqual(posted, ['1:step one']);
+  await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
+  for (let part = 2; part <= 32; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  await assert.rejects(service.progress(task.id, task.lease!, 'one too many'), /limit reached/);
+  await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
+  assert.equal(f.sent, 0);
+});
