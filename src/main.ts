@@ -525,12 +525,12 @@ async function main() {
             key: context.key, session: task.context!.session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, 'rooms'),
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
-        progress: async (task, text, part) => {
+        progress: async (task, text, part, notice) => {
           if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
           const relation = task.event.content?.['m.relates_to'];
           const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
             ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
-          const parts = replyContent(text, true, false, 'm.text');
+          const parts = replyContent(text, true, false, notice ? 'm.notice' : 'm.text');
           let eventId: string | undefined;
           for (const [index, content] of parts.entries()) {
             const encrypted = await client.crypto.encryptRoomEvent(task.room, 'm.room.message',
