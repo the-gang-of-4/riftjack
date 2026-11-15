@@ -20,6 +20,7 @@ export type WorkerTransport = {
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
   progress?: (task: WorkerTask, text: string, part: number) => Promise<string | void>;
   roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
+  signal?: (task: WorkerTask) => Promise<void>;
   report: (error: unknown) => void;
 };
 export class WorkerService {
@@ -246,6 +247,18 @@ export class WorkerService {
     const eventId = await this.transport.progress(task, text.trim(), part);
     this.queue.checkLease(id, lease);
     return { sent: true, part, ...(typeof eventId === 'string' && { eventId }) };
+  }
+  // The worker reports the moment a message reached the model; the connector owns
+  // the only reaction vocabulary, so it decides how that is shown in the room.
+  async signal(id: string, lease: string, phase: unknown) {
+    const task = this.queue.checkLease(id, lease);
+    await this.allowed(task);
+    if (phase !== 'sent_to_model') throw new WorkerError(400, 'Unknown signal phase.');
+    if (!task.event.event_id) throw new WorkerError(409, 'This task has no event to mark.');
+    if (!this.transport.signal) throw new WorkerError(403, 'Activity reactions are not configured.');
+    await this.transport.signal(task);
+    this.queue.checkLease(id, lease);
+    return { marked: true, phase, eventId: task.event.event_id };
   }
   async deliver() {
     if (this.delivering || this.stopped) return;

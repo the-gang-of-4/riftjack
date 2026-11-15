@@ -352,12 +352,21 @@ async function main() {
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
     const turnReaction = new TurnReaction(state, account.userId, {
-      send: (room, eventId) => client.sendRawEvent(room, 'm.reaction', {
-        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key: '🟦' },
+      send: (room, eventId, key) => client.sendRawEvent(room, 'm.reaction', {
+        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key },
       }),
       remove: (room, eventId) => client.redactEvent(room, eventId),
     }, linkedAgent?.home);
     const turnStarted = () => turnReaction.started();
+    // 👀 means "this message is with the model now". The worker signals it, so the
+    // marker tracks the model call rather than the moment the task was claimed.
+    const turnThinking = (room: string, eventId: string, sender: string) =>
+      turnReaction.thinking(room, eventId, async target => {
+        if (!config.turnCompletionReactions || stopping || restart.pending) return false;
+        const permitted = target === room ? await privateRoom(target, sender)
+          : !!linkedAgent && await isPrivateRoom(client, target, account.userId, linkedAgent.owner, authorized);
+        return permitted && !stopping && !restart.pending;
+      });
     const turnCompleted = (room: string, eventId: string, sender: string, idle = () => bridge instanceof Bridge && !bridge.pendingTurns) =>
       turnReaction.completed(room, eventId, async target => {
         if (!config.turnCompletionReactions || stopping || restart.pending || !idle()) return false;
@@ -463,6 +472,7 @@ async function main() {
           return result.event_id as string;
         },
         roomTitle,
+        signal: async task => { await turnThinking(task.room, task.event.event_id!, task.event.sender!); },
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,
           () => !queue.list().some(task => ['queued', 'leased', 'replied'].includes(task.status))),
