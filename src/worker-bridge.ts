@@ -7,8 +7,12 @@ import { WorkerError, type WorkerQueue, type WorkerTask } from './worker-queue.j
 import type { WorkerService } from './worker-service.js';
 import { reactionFeedback, type ReactionReader } from './reaction-feedback.js';
 
+// Как часто одному спикеру в одной комнате повторяют подсказку про упоминание.
+const HINT_INTERVAL_MS = 10 * 60_000;
+
 export class WorkerBridge {
   private stopped = false;
+  private hints = new Map<string, number>();
   constructor(private options: { botId: string; authorized: (sender: string) => boolean;
     privateRoom: (room: string, sender: string) => Promise<boolean>; queue: WorkerQueue;
     reactionTarget?: ReactionReader; links?: ConversationLinks; since?: number;
@@ -48,6 +52,7 @@ export class WorkerBridge {
       links!.observe(o.botId, room, event);
       if (event.sender !== shared.owner) {
         if (this.speakerTurn(shared, event)) { this.enqueue(room, event); return; }
+        await this.speakerFeedback(room, event, shared);
         links!.mention(o.botId, room, event, notice => this.enqueue(room, notice));
         return;
       }
@@ -105,7 +110,42 @@ export class WorkerBridge {
       event.type === 'm.room.message' && content?.msgtype === 'm.text' &&
       typeof content.body === 'string' && !content.body.trim().startsWith('!') &&
       content['m.relates_to']?.rel_type !== 'm.replace' &&
-      !!content['m.mentions']?.user_ids?.includes(o.botId);
+      (shared.requireMention === false || !!content['m.mentions']?.user_ids?.includes(o.botId));
+  }
+  // Спикер не должен гадать, жив ли агент и услышали ли его: команда !status
+  // отвечает сразу, а сообщение, не запустившее ход, получает одну редкую
+  // подсказку о том, что оно всё равно сохранено в истории комнаты.
+  // Посторонние и наблюдатели без права говорить не получают ничего.
+  private async speakerFeedback(room: string, event: MatrixEvent,
+    shared: NonNullable<ReturnType<ConversationLinks['room']>>): Promise<void> {
+    const o = this.options, content = event.content;
+    if (!shared.speakers?.includes(event.sender!) || !o.authorized(event.sender!) ||
+        event.type !== 'm.room.message' || content?.msgtype !== 'm.text' ||
+        typeof content.body !== 'string' || content[NOTICE]) return;
+    const body = content.body.trim();
+    if (body.startsWith('!') && body !== '!status') return;
+    try {
+      if (body === '!status') { await o.reply(room, event, this.statusText(room, event)); return; }
+      const throttle = room + '\n' + event.sender, now = Date.now();
+      if (now - (this.hints.get(throttle) ?? 0) < HINT_INTERVAL_MS) return;
+      if (this.hints.size >= 100) this.hints.clear();
+      this.hints.set(throttle, now);
+      await o.reply(room, event, 'Бот отвечает в этой комнате только на обращения с упоминанием. '
+        + 'Сообщение не потеряно: оно сохранено в истории комнаты и будет передано агенту '
+        + 'целиком на следующем ходе. ' + this.statusText(room, event)
+        + ' Команда !status повторит эту сводку.');
+    } catch { /* подсказка не стоит падения коннектора */ }
+  }
+  private statusText(room: string, event: MatrixEvent): string {
+    const o = this.options, links = o.links;
+    let session: string;
+    try { session = links ? links.key(o.botId, room, event) : sessionKey(room, event); }
+    catch { return 'Состояние очереди сейчас недоступно.'; }
+    const tasks = o.queue.list().filter(task => task.conversation.startsWith(session + '\n'));
+    const queued = tasks.filter(task => task.status === 'queued' || (task.status === 'leased' && task.leaseUntil! <= Date.now())).length;
+    const working = tasks.filter(task => task.status === 'leased' && task.leaseUntil! > Date.now()).length;
+    const sending = tasks.filter(task => task.status === 'replied').length;
+    return `Очередь: ${queued}. В работе: ${working}. Ждёт доставки: ${sending}.`;
   }
   private enqueue(room: string, event: MatrixEvent) {
     const o = this.options, links = o.links;
