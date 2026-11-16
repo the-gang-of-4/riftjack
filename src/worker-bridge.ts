@@ -24,6 +24,7 @@ export class WorkerBridge {
           !o.authorized(shared.owner) || !(await o.privateRoom(room, shared.owner))) return;
       links!.observe(o.botId, room, event);
       if (event.sender !== shared.owner) {
+        if (this.speakerTurn(shared, event)) { this.enqueue(room, event); return; }
         links!.mention(o.botId, room, event, notice => this.enqueue(room, notice));
         return;
       }
@@ -70,6 +71,18 @@ export class WorkerBridge {
     }
     if (body.length > 16_000) { await o.reply(room, event, 'Messages must be at most 16,000 characters.'); return; }
     this.enqueue(room, event);
+  }
+  // A configured human speaker may address the agent directly, but only by
+  // mentioning it: the room belongs to its owner, so an unaddressed message is
+  // conversation rather than a task. Connector commands stay owner-only, and a
+  // speaker never reaches them through this path.
+  private speakerTurn(shared: NonNullable<ReturnType<ConversationLinks['room']>>, event: MatrixEvent): boolean {
+    const o = this.options, content = event.content;
+    return !!shared.speakers?.includes(event.sender!) && o.authorized(event.sender!) &&
+      event.type === 'm.room.message' && content?.msgtype === 'm.text' &&
+      typeof content.body === 'string' && !content.body.trim().startsWith('!') &&
+      content['m.relates_to']?.rel_type !== 'm.replace' &&
+      !!content['m.mentions']?.user_ids?.includes(o.botId);
   }
   private enqueue(room: string, event: MatrixEvent) {
     const o = this.options, links = o.links;

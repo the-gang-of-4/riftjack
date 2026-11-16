@@ -11,7 +11,10 @@ import { PEER_CREDIT, MENTION_REPLY_LIMIT, peerMentionReminder } from './routing
 export { PEER_CREDIT, MENTION_REPLY_LIMIT } from './routing-instructions.js';
 
 type Agent = { bot: string; owner: string; home: string; session: string; thread?: string };
-type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[] };
+type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[];
+  // Observers whose messages may address the agents directly. Observation alone
+  // grants no authority; speaking is a separate, explicit grant.
+  speakers?: string[] };
 type Configuration = { version: 1; agents: Agent[]; rooms: Room[] };
 type Entry = { seq: number; id: string; sender: string; role: 'human' | 'agent' | 'participant'; body: string; type: string; reply?: string };
 type Cursor = { seq: number; offset: number };
@@ -104,6 +107,7 @@ export class ConversationLinks {
           !room.bots.every(matrixUser) || (room.observers !== undefined && (!Array.isArray(room.observers) || !room.observers.every(matrixUser))) || !unique(roomMembers(room)) || c.agents.some(a => a.home === room.room) ||
           !room.bots.some(bot => c.agents.some(a => a.bot === bot))) throw new PublicError('A shared room requires the owner and distinct agents, including a linked local agent.');
       if (room.executors !== undefined && (!Array.isArray(room.executors) || !room.executors.every(id => matrixUser(id) && room.observers?.includes(id)) || !unique(room.executors))) throw new PublicError('Executors must be distinct configured observers.');
+      if (room.speakers !== undefined && (!Array.isArray(room.speakers) || !room.speakers.every(id => matrixUser(id) && room.observers?.includes(id)) || !unique(room.speakers))) throw new PublicError('Speakers must be distinct configured observers.');
       for (const bot of room.bots) {
         if (accounts.some(a => a.userId === bot) && !c.agents.some(a => a.bot === bot)) throw new PublicError('Every local participant in a shared room must have an explicit session link.');
       }
@@ -201,16 +205,26 @@ export class ConversationLinks {
     const kind = this.accounts.find(account => account.userId === a.bot)!.kind as 'codex' | 'claude' | 'pi' | 'grok';
     if (this.state.session(this.anchor(a))[kind] !== a.session) throw new PublicError('Linked session is missing or changed. Restore its state or explicitly reconfigure the link; no replacement session was created.');
   }
+  // Who may speak in the agent's pinned session: its owner, in the agent's home
+  // or in any shared room it is linked to, plus the humans explicitly listed as
+  // speakers of that particular shared room. An observer who is not a speaker
+  // only contributes context and keeps no authority over the agent.
+  private speaker(bot: string, room: string, sender: string | undefined): boolean {
+    const a = this.agent(bot);
+    if (!a || !sender) return false;
+    if (sender === a.owner) return room === a.home || !!this.room(bot, room);
+    return this.room(bot, room)?.speakers?.includes(sender) === true;
+  }
   key(bot: string, room: string, event: MatrixEvent): string {
     const a = this.agent(bot);
-    if (!a || event.sender !== a.owner || (room !== a.home && !this.room(bot, room))) throw new PublicError('This conversation is not linked to the agent.');
+    if (!a || !this.speaker(bot, room, event.sender)) throw new PublicError('This conversation is not linked to the agent.');
     this.assertSession(a);
     return this.anchor(a);
   }
   async allowed(bot: string, room: string, sender: string, getState: () => Promise<RoomState>): Promise<boolean> {
     const a = this.agent(bot);
-    if (!a || sender !== a.owner) return false;
     const shared = this.room(bot, room);
+    if (!a || !this.speaker(bot, room, sender)) return false;
     if (room !== a.home && !shared) return false;
     const state = await getState();
     if (!shared) return isPrivateRoomState(state, bot, sender);
