@@ -14,7 +14,10 @@ type Agent = { bot: string; owner: string; home: string; session: string; thread
 type Room = { room: string; owner: string; bots: string[]; observers?: string[]; executors?: string[]; addresses?: Record<string, string[]>; strictRoster?: boolean;
   // Observers whose messages may address the agents directly. Observation alone
   // grants no authority; speaking is a separate, explicit grant.
-  speakers?: string[] };
+  speakers?: string[];
+  // False lets every speaker message start a turn; by default a speaker has to
+  // mention the agent, so ordinary conversation in the room does not wake it.
+  requireMention?: boolean };
 type Configuration = { version: 1; agents: Agent[]; rooms: Room[] };
 type Entry = { seq: number; id: string; sender: string; role: 'human' | 'agent' | 'participant'; body: string; type: string; reply?: string };
 type Cursor = { seq: number; offset: number };
@@ -133,6 +136,7 @@ export class ConversationLinks {
         this.addresses.set(room.room, aliases.sort((a, b) => b.value.length - a.value.length));
       }
       if (room.speakers !== undefined && (!Array.isArray(room.speakers) || !room.speakers.every(id => matrixUser(id) && room.observers?.includes(id)) || !unique(room.speakers))) throw new PublicError('Speakers must be distinct configured observers.');
+      if (room.requireMention !== undefined && typeof room.requireMention !== 'boolean') throw new PublicError('requireMention must be a boolean.');
       for (const bot of room.bots) {
         if (accounts.some(a => a.userId === bot) && !c.agents.some(a => a.bot === bot)) throw new PublicError('Every local participant in a shared room must have an explicit session link.');
       }

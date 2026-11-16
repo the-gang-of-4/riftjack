@@ -25,14 +25,15 @@ const baseState = [stateEvent('m.room.encryption', { algorithm: 'm.megolm.v1.aes
   stateEvent('m.room.join_rules', { join_rule: 'invite' }),
   stateEvent('m.room.history_visibility', { history_visibility: 'joined' })];
 
-function fixture(t: { after(fn: () => void): void }) {
+function fixture(t: { after(fn: () => void): void }, opts: { requireMention?: boolean } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'worker-observer-')));
   const state = new State(join(dir, 'state.json'));
   state.update(sessionKey(home, event('$anchor', '', owner)), { grok: 'shared-session' });
   const path = join(dir, 'links.json');
   writeFileSync(path, JSON.stringify({ version: 1,
     agents: [{ bot, owner, home, session: 'shared-session' }],
-    rooms: [{ room, owner, bots: [bot], observers: [observer, mute], speakers: [observer] }] }));
+    rooms: [{ room, owner, bots: [bot], observers: [observer, mute], speakers: [observer],
+      ...(opts.requireMention !== undefined && { requireMention: opts.requireMention }) }] }));
   const links = new ConversationLinks(path, join(dir, 'history.json'),
     [{ userId: bot, kind: 'grok', name: 'Worker', accessToken: 'test' }], state, owner);
   const queue = new WorkerQueue(join(dir, 'queue.sqlite'));
@@ -71,11 +72,50 @@ test('an observer without the speaker grant keeps no authority over the worker',
   const f = fixture(t);
   await f.inbox.handle(room, event('$mute', 'worker, do this for me', mute, [bot]));
   assert.equal(f.queue.list().length, 0);
+  assert.deepEqual(f.control, []); // наблюдателю без права говорить бот не отвечает
+
   assert.throws(() => f.links.key(bot, room, event('$mute2', 'x', mute)), /not linked/);
   // Но его сообщение видно агенту как контекст общей комнаты.
   await f.inbox.handle(room, event('$ask', 'worker, help', observer, [bot]));
   const claimed = await f.service.claim();
   assert.match(claimed!.text, /worker, do this for me/);
+});
+
+test('an unaddressed speaker message is acknowledged once and stays out of the queue', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(room, event('$plain', 'anybody here?', observer));
+  assert.equal(f.queue.list().length, 0);
+  assert.equal(f.control.length, 1);
+  assert.match(f.control[0], /только на обращения с упоминанием/);
+  assert.match(f.control[0], /Очередь: 0\. В работе: 0/);
+  // Подсказка не повторяется на каждое сообщение: иначе комната утонет в них.
+  await f.inbox.handle(room, event('$plain2', 'hello?', observer));
+  assert.equal(f.control.length, 1);
+  assert.equal(f.queue.list().length, 0);
+});
+
+test('a speaker can ask the connector whether the agent is busy', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(room, event('$ask', 'worker, help', observer, [bot]));
+  await f.inbox.handle(room, event('$status', '!status', observer));
+  assert.equal(f.queue.list().length, 1); // команда не превратилась в задачу
+  assert.equal(f.control.length, 1);
+  assert.match(f.control[0], /Очередь: 1\. В работе: 0/);
+  // Чужая команда от спикера не исполняется и не обсуждается.
+  await f.inbox.handle(room, event('$reset2', '!reset', observer));
+  assert.equal(f.control.length, 1);
+  assert.equal(f.queue.list().length, 1);
+});
+
+test('requireMention=false lets every speaker message start a turn', async t => {
+  const f = fixture(t, { requireMention: false });
+  await f.inbox.handle(room, event('$free', 'just asking', observer));
+  assert.equal(f.queue.list().length, 1);
+  assert.deepEqual(f.control, []);
+  // Команды и в этом режиме остаются владельческими.
+  await f.inbox.handle(room, event('$cmd', '!cancel', observer));
+  assert.equal(f.queue.list().length, 1);
+  assert.deepEqual(f.control, []);
 });
 
 test('observer commands and unconfigured senders never reach the worker', async t => {
