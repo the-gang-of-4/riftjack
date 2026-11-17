@@ -41,6 +41,7 @@ def main():
         if name == 'progress':
             cmd.add_argument('--text-file', required=True, help='UTF-8 intermediate step to post in the room')
             cmd.add_argument('--notice', action='store_true', help='Send as m.notice: a machine status line, not the agent speaking')
+            cmd.add_argument('--replace', action='store_true', help='Edit this turn\'s previous status line instead of sending a new message')
         if name == 'signal': cmd.add_argument('--phase', required=True, help='Lifecycle phase; sent_to_model marks the message with 👀')
         if name == 'rooms':
             cmd.add_argument('--request-file', required=True, help='Room operation JSON; send_files uses local path/name entries')
@@ -84,6 +85,7 @@ def main():
     if args.command == 'progress':
         body['text'] = Path(args.text_file).read_text(encoding='utf-8')
         if args.notice: body['notice'] = True
+        if args.replace: body['replace'] = True
     if args.command == 'signal': body['phase'] = args.phase
     if args.command == 'rooms':
         operation = json.loads(Path(args.request_file).read_text())

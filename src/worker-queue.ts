@@ -21,7 +21,7 @@ export type WorkerTask = {
   initiative?: boolean;
   // Set when a running turn pulled this message into itself instead of leaving
   // it for a separate turn; such a task is closed with a silent NO_REPLY.
-  absorbed?: boolean; progressCount?: number;
+  absorbed?: boolean; progressCount?: number; progressEventId?: string;
 };
 
 // One database per bot; only the connector opens it. A committed enqueue precedes
@@ -109,10 +109,15 @@ export class WorkerQueue {
   progressPart(id: string, lease: string): number {
     const task = this.checkLease(id, lease);
     const part = (task.progressCount ?? 0) + 1;
-    // Enough for one line per step of a long turn plus the worker's own heartbeats.
-    if (part > 120) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    // Status lines edit one message, so this counts updates rather than messages:
+    // enough for every step of a long turn plus the worker's heartbeats.
+    if (part > 400) throw new WorkerError(400, 'Progress message limit reached for this task.');
     task.progressCount = part; this.save(task);
     return part;
+  }
+  setProgressEvent(id: string, lease: string, eventId: string) {
+    const task = this.checkLease(id, lease);
+    task.progressEventId = eventId; this.save(task);
   }
   hasEvent(eventId: string) { return !!this.db.prepare('SELECT id FROM jobs WHERE event_id = ?').get(eventId); }
   get pending(): boolean {

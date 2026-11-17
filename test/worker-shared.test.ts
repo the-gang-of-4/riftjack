@@ -393,7 +393,7 @@ test('the worker marks a message as sent to the model, and only with a known pha
   await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
 });
 
-test('a leased turn posts progress to its own room within a per-task bound', async t => {
+test('a leased turn posts progress, edits only its own status line, and stays in bounds', async t => {
   const f = fixture(t);
   await f.inbox.handle(home, event('$work', 'do the work'));
   const task = (await f.worker.claim())!;
@@ -401,16 +401,28 @@ test('a leased turn posts progress to its own room within a per-task bound', asy
   const posted: string[] = [];
   const service = new WorkerService(f.queue, join(f.dir, 'progress'), 100, {
     allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
-    progress: async (_task, text, part, notice) => { posted.push(part + ':' + text + (notice ? ':notice' : ':text')); return '$progress' + part; },
+    progress: async (_task, text, part, notice, replaceEventId) => {
+      posted.push(part + ':' + text + ':' + (notice ? 'notice' : 'text') + ':' + (replaceEventId ?? 'new'));
+      return '$progress' + part;
+    },
   });
   t.after(() => service.stop());
-  assert.deepEqual(await service.progress(task.id, task.lease!, '  step one  '), { sent: true, part: 1, eventId: '$progress1' });
-  await service.progress(task.id, task.lease!, 'status line', true);
-  assert.deepEqual(posted, ['1:step one:text', '2:status line:notice']);
+  // Слова агента — новое событие; строка статуса правит первую строку статуса.
+  assert.deepEqual(await service.progress(task.id, task.lease!, '  step one  '),
+    { sent: true, part: 1, edited: false, eventId: '$progress1' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status two', true, true),
+    { sent: true, part: 2, edited: false, eventId: '$progress2' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status three', true, true),
+    { sent: true, part: 3, edited: true, eventId: '$progress3' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'agent words'),
+    { sent: true, part: 4, edited: false, eventId: '$progress4' });
+  assert.deepEqual(posted, ['1:step one:text:new', '2:status two:notice:new',
+    '3:status three:notice:$progress2', '4:agent words:text:new']);
   await assert.rejects(service.progress(task.id, task.lease!, 'x', 'yes'), /boolean/);
+  await assert.rejects(service.progress(task.id, task.lease!, 'x', true, 'yes'), /boolean/);
   await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
-  for (let part = 3; part <= 120; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  for (let part = 5; part <= 400; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
   await assert.rejects(service.progress(task.id, task.lease!, 'one too many'), /limit reached/);
   await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
   assert.equal(f.sent, 0);

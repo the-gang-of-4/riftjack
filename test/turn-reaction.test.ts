@@ -42,10 +42,26 @@ test('thinking marks the human message and accumulates until the turn completes'
   assert.equal(state.turnReactions('@bot:test').length, 2);
   // Завершение хода снимает оба маркера и ставит один на собственный ответ.
   await reaction.completed('!room:test', '$reply', allowed);
-  assert.deepEqual(calls.slice(2), ['remove !room:test $r1', 'remove !room:test $r2', 'send !room:test $reply 🟦']);
+  assert.deepEqual(calls.slice(2), ['remove !room:test $r1', 'remove !room:test $r2', 'send !room:test $reply ⬜']);
   assert.equal(state.turnReactions('@bot:test').length, 1);
   await reaction.started();
   assert.equal(state.turnReactions('@bot:test').length, 0);
+});
+
+test('persisted markers are history: nothing is redacted and nothing is tracked', async t => {
+  const { file, state } = fixture(t); const calls: string[] = [];
+  const reaction = new TurnReaction(state, '@bot:test', {
+    send: async (room, id, key) => { calls.push('send ' + room + ' ' + id + ' ' + key); return '$r' + calls.length; },
+    remove: async (room, id) => { calls.push('remove ' + room + ' ' + id); },
+  }, undefined, true);
+  await reaction.started();
+  await reaction.thinking('!room:test', '$question', allowed);
+  await reaction.completed('!room:test', '$reply', allowed);
+  await new TurnReaction(new State(file), '@bot:test', {
+    send: async () => { assert.fail('No second marker'); }, remove: async () => { assert.fail('Nothing to remove'); },
+  }, undefined, true).started();
+  assert.deepEqual(calls, ['send !room:test $question 👀', 'send !room:test $reply ⬜']);
+  assert.deepEqual(state.turnReactions('@bot:test'), []);
 });
 
 test('thinking sends nothing when reactions are not allowed', async t => {
