@@ -6,15 +6,18 @@ type Transport = {
 };
 
 // 👀 on a human message has exactly one meaning: that message has been handed to
-// the model. 🟦 on the bot's reply marks the turn that answered it as complete.
+// the model. ⬜ on the bot's reply marks the turn that answered it as complete.
 export const THINKING_KEY = '👀';
-export const COMPLETED_KEY = '🟦';
+export const COMPLETED_KEY = '⬜';
 
 // One marker in the reply room and, for linked agents, one in their private home.
 export class TurnReaction {
   private revision = 0;
   private tail: Promise<void> = Promise.resolve();
-  constructor(private state: State, private bot: string, private transport: Transport, private home?: string) {}
+  // persist: markers are conversation history and are never redacted, so they are
+  // not tracked for removal either. Without it a marker lives until the next turn.
+  constructor(private state: State, private bot: string, private transport: Transport, private home?: string,
+    private persist = false) {}
 
   rememberReply(room: string, eventId: string) {
     if (room === this.home) this.state.saveHomeReply(this.bot, { room, eventId });
@@ -27,6 +30,7 @@ export class TurnReaction {
   }
 
   private async clear() {
+    if (this.persist) return;
     const errors: unknown[] = [];
     for (const marker of this.state.turnReactions(this.bot)) {
       try {
@@ -50,6 +54,7 @@ export class TurnReaction {
     return this.serialize(async () => {
       if (revision !== this.revision || !(await allowed(room))) return;
       const reactionId = await this.transport.send(room, eventId, THINKING_KEY);
+      if (this.persist) return;
       if (revision !== this.revision) {
         try { await this.transport.remove(room, reactionId); } catch { /* a newer turn owns the markers */ }
         return;
@@ -71,6 +76,7 @@ export class TurnReaction {
         if (!(await allowed(target.room))) continue;
         if (revision !== this.revision) break;
         const reactionId = await this.transport.send(target.room, target.eventId, COMPLETED_KEY);
+        if (this.persist) continue;
         this.state.saveTurnReactions(this.bot, [...this.state.turnReactions(this.bot), { room: target.room, eventId: reactionId }]);
         // A new task or queued update can arrive while either send is in flight.
         if (revision !== this.revision || !(await allowed(target.room)) || revision !== this.revision) {

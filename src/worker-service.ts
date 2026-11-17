@@ -17,7 +17,7 @@ export type WorkerTransport = {
   prompted?: () => void;
   roomAllowed?: (task: WorkerTask, room: string) => Promise<boolean>;
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
-  progress?: (task: WorkerTask, text: string, part: number, notice: boolean) => Promise<string | void>;
+  progress?: (task: WorkerTask, text: string, part: number, notice: boolean, replaceEventId?: string) => Promise<string | void>;
   roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
   signal?: (task: WorkerTask) => Promise<void>;
   report: (error: unknown) => void;
@@ -223,16 +223,23 @@ export class WorkerService {
   }
   // notice=true marks a machine status line rather than something the agent
   // chose to say, so clients can render the two differently.
-  async progress(id: string, lease: string, text: unknown, notice?: unknown) {
+  // replace: edit the turn's existing status line instead of adding a message.
+  // An edit keeps pointing at the first event, so the room shows one live line.
+  async progress(id: string, lease: string, text: unknown, notice?: unknown, replace?: unknown) {
     const task = this.queue.checkLease(id, lease);
     await this.allowed(task);
     if (typeof text !== 'string' || !text.trim() || text.length > 4000) throw new WorkerError(400, 'Supply progress text of 1 to 4000 characters.');
     if (notice !== undefined && typeof notice !== 'boolean') throw new WorkerError(400, 'The notice flag must be a boolean.');
+    if (replace !== undefined && typeof replace !== 'boolean') throw new WorkerError(400, 'The replace flag must be a boolean.');
     if (!this.transport.progress) throw new WorkerError(403, 'Progress messages are not configured.');
     const part = this.queue.progressPart(id, lease);
-    const eventId = await this.transport.progress(task, text.trim(), part, notice === true);
+    const target = replace === true ? this.queue.get(id).progressEventId : undefined;
+    const eventId = await this.transport.progress(task, text.trim(), part, notice === true, target);
     this.queue.checkLease(id, lease);
-    return { sent: true, part, ...(typeof eventId === 'string' && { eventId }) };
+    // The anchor is the first status line only: a message the agent chose to say
+    // must never be rewritten by a later step.
+    if (typeof eventId === 'string' && replace === true && !target) this.queue.setProgressEvent(id, lease, eventId);
+    return { sent: true, part, edited: !!target, ...(typeof eventId === 'string' && { eventId }) };
   }
   // The worker reports the moment a message reached the model; the connector owns
   // the only reaction vocabulary, so it decides how that is shown in the room.

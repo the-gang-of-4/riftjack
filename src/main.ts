@@ -302,7 +302,7 @@ async function main() {
         'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key },
       }),
       remove: (room, eventId) => client.redactEvent(room, eventId),
-    }, linkedAgent?.home);
+    }, linkedAgent?.home, config.turnReactionsPersist);
     const turnStarted = () => turnReaction.started();
     // 👀 means "this message is with the model now". The worker signals it, so the
     // marker tracks the model call rather than the moment the task was claimed.
@@ -381,12 +381,25 @@ async function main() {
             key: context.key, session: task.context!.session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, 'rooms'),
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
-        progress: async (task, text, part, notice) => {
+        progress: async (task, text, part, notice, replaceEventId) => {
           if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
           const relation = task.event.content?.['m.relates_to'];
           const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
             ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
           const parts = replyContent(text, true, false, notice ? 'm.notice' : 'm.text');
+          if (replaceEventId) {
+            // Правка одного и того же события: комната видит живую строку статуса,
+            // а не транскрипт каждого шага.
+            const first = parts[0] as Record<string, unknown> | undefined;
+            if (!first) return undefined;
+            const edit = await client.crypto.encryptRoomEvent(task.room, 'm.room.message', {
+              msgtype: first.msgtype, body: '* ' + String(first.body ?? ''), 'm.new_content': first,
+              'm.relates_to': { rel_type: 'm.replace', event_id: replaceEventId },
+            });
+            const edited = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
+              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100)), null, edit);
+            return edited.event_id as string;
+          }
           let eventId: string | undefined;
           for (const [index, content] of parts.entries()) {
             const encrypted = await client.crypto.encryptRoomEvent(task.room, 'm.room.message',

@@ -50,6 +50,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   if (claudeServiceTier && !['default', 'fast'].includes(claudeServiceTier)) throw new Error('CLAUDE_SERVICE_TIER must be default, fast or blank.');
   const turnCompletionReactions = env.TURN_COMPLETION_REACTIONS?.trim() || 'true';
   if (!['true', 'false'].includes(turnCompletionReactions)) throw new Error('TURN_COMPLETION_REACTIONS must be true or false.');
+  const turnReactionsPersist = env.TURN_REACTIONS_PERSIST?.trim() || 'false';
+  if (!['true', 'false'].includes(turnReactionsPersist)) throw new Error('TURN_REACTIONS_PERSIST must be true or false.');
   const timeoutMs = Number(env.TASK_TIMEOUT_SECONDS || '86400') * 1000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 86_400_000) {
     throw new Error('TASK_TIMEOUT_SECONDS must be between 1 and 86400.');
@@ -102,6 +104,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     dataDir: resolve(env.DATA_DIR || './data'),
     timeoutMs,
     turnCompletionReactions: turnCompletionReactions === 'true',
+    turnReactionsPersist: turnReactionsPersist === 'true',
     maxMediaBytes,
     mediaUploadTimeoutMs,
     fetch: loadFetchConfig(env, workspace),
