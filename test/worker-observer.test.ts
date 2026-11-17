@@ -25,13 +25,15 @@ const baseState = [stateEvent('m.room.encryption', { algorithm: 'm.megolm.v1.aes
   stateEvent('m.room.join_rules', { join_rule: 'invite' }),
   stateEvent('m.room.history_visibility', { history_visibility: 'joined' })];
 
-function fixture(t: { after(fn: () => void): void }, opts: { requireMention?: boolean } = {}) {
+function fixture(t: { after(fn: () => void): void },
+  opts: { requireMention?: boolean; perRoomSessions?: boolean } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'worker-observer-')));
   const state = new State(join(dir, 'state.json'));
   state.update(sessionKey(home, event('$anchor', '', owner)), { grok: 'shared-session' });
   const path = join(dir, 'links.json');
   writeFileSync(path, JSON.stringify({ version: 1,
-    agents: [{ bot, owner, home, session: 'shared-session' }],
+    agents: [{ bot, owner, home, session: 'shared-session',
+      ...(opts.perRoomSessions !== undefined && { perRoomSessions: opts.perRoomSessions }) }],
     rooms: [{ room, owner, bots: [bot], observers: [observer, mute], speakers: [observer],
       ...(opts.requireMention !== undefined && { requireMention: opts.requireMention }) }] }));
   const links = new ConversationLinks(path, join(dir, 'history.json'),
@@ -116,6 +118,31 @@ test('requireMention=false lets every speaker message start a turn', async t => 
   await f.inbox.handle(room, event('$cmd', '!cancel', observer));
   assert.equal(f.queue.list().length, 1);
   assert.deepEqual(f.control, []);
+});
+
+test('per-room sessions keep rooms apart and unite the people inside one room', async t => {
+  const f = fixture(t, { perRoomSessions: true, requireMention: false });
+  // Одна комната — одна сессия на всех её участников: владелец и спикер в одном диалоге.
+  assert.equal(f.links.key(bot, room, event('$her', 'hello', observer)),
+    f.links.key(bot, room, event('$his', 'hello', owner)));
+  // Другая комната — другой диалог, как второй терминал в той же директории.
+  assert.notEqual(f.links.key(bot, home, event('$dm', 'hello', owner)),
+    f.links.key(bot, room, event('$his2', 'hello', owner)));
+});
+
+test('without per-room sessions every linked room shares the agent session', async t => {
+  const f = fixture(t);
+  assert.equal(f.links.key(bot, home, event('$dm', 'x', owner)),
+    f.links.key(bot, room, event('$gr', 'y', observer)));
+});
+
+test('the room owner cancels a speaker task in a shared room', async t => {
+  const f = fixture(t, { perRoomSessions: true, requireMention: false });
+  await f.inbox.handle(room, event('$her', 'do this', observer));
+  assert.equal(f.queue.list().length, 1);
+  await f.inbox.handle(room, event('$stop', '!cancel', owner));
+  assert.equal(f.queue.list().find(x => x.event.event_id === '$her')!.status, 'cancelled');
+  assert.equal(f.control.length, 1);
 });
 
 test('observer commands and unconfigured senders never reach the worker', async t => {
