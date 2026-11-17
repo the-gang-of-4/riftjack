@@ -10,6 +10,11 @@ import { reactionFeedback, type ReactionReader } from './reaction-feedback.js';
 // Как часто одному спикеру в одной комнате повторяют подсказку про упоминание.
 const HINT_INTERVAL_MS = 10 * 60_000;
 
+const threadOf = (event: MatrixEvent): string | null => {
+  const relation = event.content?.['m.relates_to'] as { rel_type?: string; event_id?: string } | undefined;
+  return relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string' ? relation.event_id : null;
+};
+
 export class WorkerBridge {
   private stopped = false;
   private hints = new Map<string, number>();
@@ -80,7 +85,13 @@ export class WorkerBridge {
         o.queue.cancel(command.id);
         await o.reply(room, event, 'This agent continues a pinned session across linked rooms. Reset is disabled; explicitly reconfigure its session link to replace that history.');
       } else if (body === '!cancel' || body === '!reset') {
-        o.queue.cancelWhere(task => task.room === room && task.event.sender === event.sender && task.conversation.startsWith(key + '\n') && sessionKey(task.room, task.event) === sessionKey(room, event));
+        // В общей комнате сессия одна на комнату, поэтому её владелец гасит и
+        // чужие задачи в ней. Тред при этом остаётся границей: отмена из треда
+        // не трогает остальные задачи комнаты.
+        const wholeRoom = !!shared && event.sender === shared.owner;
+        const cancelThread = threadOf(event);
+        o.queue.cancelWhere(task => task.room === room && task.conversation.startsWith(key + '\n') &&
+          threadOf(task.event) === cancelThread && (wholeRoom || task.event.sender === event.sender));
         if (body === '!reset') o.state.update(key, { grok: randomUUID() });
         o.queue.cancel(command.id);
         await o.reply(room, event, body === '!reset' ? 'New worker conversation started. Previous tasks were cancelled.' : 'Queued tasks and leases cancelled. The remote worker must observe cancellation; completed actions are not undone.');
