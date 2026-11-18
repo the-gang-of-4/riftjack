@@ -330,6 +330,16 @@ test('the worker marks a message as sent to the model, and only with a known pha
   await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
 });
 
+test('progress updates are bounded per task', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'progress-bound-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const queue = new WorkerQueue(join(dir, 'queue.sqlite'), Date.now, 300_000, 3);
+  t.after(() => queue.close());
+  const claimed = queue.claim(queue.enqueue(home, event('$bound'), 'conv')!.id)!;
+  assert.deepEqual([1, 2, 3].map(() => queue.progressPart(claimed.id, claimed.lease!)), [1, 2, 3]);
+  assert.throws(() => queue.progressPart(claimed.id, claimed.lease!), /limit reached/);
+});
+
 test('a leased turn posts progress, edits only its own status line, and stays in bounds', async t => {
   const f = fixture(t);
   await f.inbox.handle(home, event('$work', 'do the work'));
@@ -359,8 +369,7 @@ test('a leased turn posts progress, edits only its own status line, and stays in
   await assert.rejects(service.progress(task.id, task.lease!, 'x', true, 'yes'), /boolean/);
   await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
-  for (let part = 5; part <= 400; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
-  await assert.rejects(service.progress(task.id, task.lease!, 'one too many'), /limit reached/);
+  for (let part = 5; part <= 12; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
   await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
   assert.equal(f.sent, 0);
 });

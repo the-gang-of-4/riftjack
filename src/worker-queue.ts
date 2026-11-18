@@ -28,7 +28,8 @@ export type WorkerTask = {
 // the Matrix sync checkpoint. Replies and outbound transaction IDs survive restarts.
 export class WorkerQueue {
   private db: DatabaseSync;
-  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000) {
+  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000,
+    readonly progressLimit = 2000) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     chmodSync(file, 0o600);
@@ -105,8 +106,8 @@ export class WorkerQueue {
     const task = this.checkLease(id, lease);
     const part = (task.progressCount ?? 0) + 1;
     // Status lines edit one message, so this counts updates rather than messages:
-    // enough for every step of a long turn plus the worker's heartbeats.
-    if (part > 400) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    // enough for every step of a multi-hour turn plus the worker's heartbeats.
+    if (part > this.progressLimit) throw new WorkerError(400, 'Progress message limit reached for this task.');
     task.progressCount = part; this.save(task);
     return part;
   }
