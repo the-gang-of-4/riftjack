@@ -363,13 +363,19 @@ test('a leased turn posts progress, edits only its own status line, and stays in
     { sent: true, part: 3, edited: true, eventId: '$progress3' });
   assert.deepEqual(await service.progress(task.id, task.lease!, 'agent words'),
     { sent: true, part: 4, edited: false, eventId: '$progress4' });
+  // После собственного сообщения строка статуса начинается заново, ниже по ленте.
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status five', true, true),
+    { sent: true, part: 5, edited: false, eventId: '$progress5' });
+  assert.deepEqual(await service.progress(task.id, task.lease!, 'status six', true, true),
+    { sent: true, part: 6, edited: true, eventId: '$progress6' });
   assert.deepEqual(posted, ['1:step one:text:new', '2:status two:notice:new',
-    '3:status three:notice:$progress2', '4:agent words:text:new']);
+    '3:status three:notice:$progress2', '4:agent words:text:new',
+    '5:status five:notice:new', '6:status six:notice:$progress5']);
   await assert.rejects(service.progress(task.id, task.lease!, 'x', 'yes'), /boolean/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x', true, 'yes'), /boolean/);
   await assert.rejects(service.progress(task.id, task.lease!, '   '), /1 to 4000 characters/);
   await assert.rejects(service.progress(task.id, task.lease!, 'x'.repeat(4001)), /1 to 4000 characters/);
-  for (let part = 5; part <= 12; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
+  for (let part = 7; part <= 12; part++) assert.equal((await service.progress(task.id, task.lease!, 'step ' + part)).part, part);
   await assert.rejects(service.progress(task.id, 'stale', 'late'), /Lease expired/);
   assert.equal(f.sent, 0);
 });
