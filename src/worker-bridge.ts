@@ -112,6 +112,11 @@ export class WorkerBridge {
         typeof content.body !== 'string' || content[NOTICE]) return;
     const body = content.body.trim();
     if (body.startsWith('!') && body !== '!status') return;
+    // Правка сообщения не становится задачей, но и подсказка про упоминание тут
+    // ни при чём — иначе человек получает совет, который не соответствует правилам
+    // комнаты.
+    if (content['m.relates_to']?.rel_type === 'm.replace') return;
+    if (shared.requireMention === false) return;
     try {
       if (body === '!status') { await o.reply(room, event, this.statusText(room, event)); return; }
       const throttle = room + '\n' + event.sender, now = Date.now();
