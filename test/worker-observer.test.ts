@@ -109,6 +109,24 @@ test('a speaker can ask the connector whether the agent is busy', async t => {
   assert.equal(f.queue.list().length, 1);
 });
 
+test('an edited speaker message gets no mention hint', async t => {
+  const f = fixture(t);
+  const edit = event('$edit', 'anybody here?', observer);
+  edit.content!['m.relates_to'] = { rel_type: 'm.replace', event_id: '$plain' };
+  await f.inbox.handle(room, edit);
+  assert.equal(f.queue.list().length, 0);
+  assert.deepEqual(f.control, []); // правка не задача, но и совет про упоминание не к месту
+});
+
+test('requireMention=false never produces a mention hint', async t => {
+  const f = fixture(t, { requireMention: false });
+  const edit = event('$edit2', 'hmm', observer);
+  edit.content!['m.relates_to'] = { rel_type: 'm.replace', event_id: '$x' };
+  await f.inbox.handle(room, edit);
+  await f.inbox.handle(room, event('$cmd', '!reset', observer));
+  assert.deepEqual(f.control, []);
+});
+
 test('requireMention=false lets every speaker message start a turn', async t => {
   const f = fixture(t, { requireMention: false });
   await f.inbox.handle(room, event('$free', 'just asking', observer));
