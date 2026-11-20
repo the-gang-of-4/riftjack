@@ -116,9 +116,10 @@ export class WorkerQueue {
     task.progressCount = part; this.save(task);
     return part;
   }
-  setProgressEvent(id: string, lease: string, eventId: string) {
+  setProgressEvent(id: string, lease: string, eventId: string | undefined) {
     const task = this.checkLease(id, lease);
-    task.progressEventId = eventId; this.save(task);
+    if (eventId === undefined) delete task.progressEventId; else task.progressEventId = eventId;
+    this.save(task);
   }
   hasEvent(eventId: string) { return !!this.db.prepare('SELECT id FROM jobs WHERE event_id = ?').get(eventId); }
   get pending(): boolean {

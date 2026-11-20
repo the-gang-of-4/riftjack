@@ -250,13 +250,18 @@ export class WorkerService {
     if (replace !== undefined && typeof replace !== 'boolean') throw new WorkerError(400, 'The replace flag must be a boolean.');
     if (!this.transport.progress) throw new WorkerError(403, 'Progress messages are not configured.');
     const part = this.queue.progressPart(id, lease);
-    const target = replace === true ? this.queue.get(id).progressEventId : undefined;
-    const eventId = await this.transport.progress(task, text.trim(), part, notice === true, target);
+    const anchor = replace === true ? this.queue.get(id).progressEventId : undefined;
+    const eventId = await this.transport.progress(task, text.trim(), part, notice === true, anchor);
     this.queue.checkLease(id, lease);
-    // The anchor is the first status line only: a message the agent chose to say
-    // must never be rewritten by a later step.
-    if (typeof eventId === 'string' && replace === true && !target) this.queue.setProgressEvent(id, lease, eventId);
-    return { sent: true, part, edited: !!target, ...(typeof eventId === 'string' && { eventId }) };
+    if (replace !== true) {
+      // A message of its own closes the current status line: the next one starts
+      // a fresh message below it instead of rewriting text the reader has already
+      // scrolled past. It also can never be rewritten by a later step.
+      this.queue.setProgressEvent(id, lease, undefined);
+    } else if (!anchor && typeof eventId === 'string') {
+      this.queue.setProgressEvent(id, lease, eventId);
+    }
+    return { sent: true, part, edited: !!anchor, ...(typeof eventId === 'string' && { eventId }) };
   }
   // The worker reports the moment a message reached the model; the connector owns
   // the only reaction vocabulary, so it decides how that is shown in the room.
