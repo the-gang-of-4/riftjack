@@ -340,6 +340,27 @@ test('progress updates are bounded per task', async t => {
   assert.throws(() => queue.progressPart(claimed.id, claimed.lease!), /limit reached/);
 });
 
+test('claim reports the message a reply points at, and nothing for a plain message', async t => {
+  const f = fixture(t);
+  const replied = event('$reply', 'what about this one?', owner);
+  replied.content!['m.relates_to'] = { 'm.in_reply_to': { event_id: '$photo' } };
+  await f.inbox.handle(home, replied);
+  const service = new WorkerService(f.queue, join(f.dir, 'reply-context'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    replyContext: async (_task, eventId) => ({ eventId, sender: bot, msgtype: 'm.image', body: 'eps_tau_re5000.png' }),
+  });
+  t.after(() => service.stop());
+  const first = (await service.claim())!;
+  assert.deepEqual(first.replyTo, { eventId: '$photo', sender: bot, msgtype: 'm.image', body: 'eps_tau_re5000.png' });
+  // Снимаем первую задачу: release вернул бы её в очередь, и следующий claim
+  // достал бы её же вместо нового сообщения.
+  f.queue.cancel(first.id);
+  await f.inbox.handle(home, event('$plain', 'and now without a reply', owner));
+  const second = (await service.claim())!;
+  assert.equal(second.text, 'and now without a reply');
+  assert.equal(second.replyTo, undefined);
+});
+
 test('a leased turn posts progress, edits only its own status line, and stays in bounds', async t => {
   const f = fixture(t);
   await f.inbox.handle(home, event('$work', 'do the work'));

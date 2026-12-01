@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import { WorkerError, WorkerQueue, type WorkerTask, type WorkerFile } from './worker-queue.js';
 import { readOutgoing, safeName, type IncomingAttachment } from './media.js';
 
+// Сообщение, на которое отвечает собеседник: без него реплай на картинку или на
+// чужую реплику приходит агенту голым текстом без предмета разговора.
+export type WorkerReplyContext = { eventId: string; sender?: string; msgtype?: string; body?: string };
+
 export type WorkerTransport = {
   initiative?: { intervalMs: number; prepare: (source: WorkerTask, text: string, eventId: string) => WorkerTask };
   allowed: (task: WorkerTask) => Promise<boolean>;
@@ -19,6 +23,7 @@ export type WorkerTransport = {
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
   progress?: (task: WorkerTask, text: string, part: number, notice: boolean, replaceEventId?: string) => Promise<string | void>;
   roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
+  replyContext?: (task: WorkerTask, eventId: string) => Promise<WorkerReplyContext | undefined>;
   signal?: (task: WorkerTask) => Promise<void>;
   report: (error: unknown) => void;
 };
@@ -80,10 +85,16 @@ export class WorkerService {
       // ever sees ids; resolve it here (the transport caches) and hand it over.
       let roomName: string | undefined;
       try { roomName = await this.transport.roomTitle?.(task); } catch (error) { this.transport.report(error); }
+      const inReplyTo = (task.event.content?.['m.relates_to'] as { 'm.in_reply_to'?: { event_id?: unknown } } | undefined)?.['m.in_reply_to']?.event_id;
+      let replyTo: WorkerReplyContext | undefined;
+      if (typeof inReplyTo === 'string' && inReplyTo && this.transport.replyContext) {
+        try { replyTo = await this.transport.replyContext(task, inReplyTo); } catch (error) { this.transport.report(error); }
+      }
       this.queue.checkLease(task.id, task.lease!);
       return { id: task.id, room: task.room, type: task.context?.type ?? 'private', agents: task.context?.agents ?? [], conversation: task.conversation, sender: task.event.sender,
         text: task.prompt ?? task.event.content?.body ?? '', hasAttachment: !!task.event.content?.file,
-        lease: task.lease, leaseUntil: task.leaseUntil, attempt: task.attempt, ...(roomName && { roomName }) };
+        lease: task.lease, leaseUntil: task.leaseUntil, attempt: task.attempt,
+        ...(roomName && { roomName }), ...(replyTo && { replyTo }) };
     }
     return null;
   }

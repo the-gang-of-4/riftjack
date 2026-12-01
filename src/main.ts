@@ -431,6 +431,19 @@ async function main() {
           return result.event_id as string;
         },
         roomTitle,
+        replyContext: async (task, eventId) => {
+          if (!(await workerAllowed(task))) throw new PublicError('Worker reply context withheld because access or room privacy changed.');
+          // reactionTarget расшифровывает цель, поэтому агент видит содержимое
+          // родительского сообщения, а не только его идентификатор.
+          const target = await reactionTarget(task.room, eventId);
+          if (!target) return undefined;
+          const content = (target.content ?? {}) as Record<string, unknown>;
+          const body = typeof content.body === 'string' ? content.body.slice(0, 1000) : undefined;
+          return { eventId,
+            ...(typeof target.sender === 'string' && { sender: target.sender }),
+            ...(typeof content.msgtype === 'string' && { msgtype: content.msgtype }),
+            ...(body !== undefined && { body }) };
+        },
         signal: async task => { await turnThinking(task.room, task.event.event_id!, task.event.sender!); },
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,
