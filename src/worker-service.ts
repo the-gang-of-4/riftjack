@@ -226,7 +226,7 @@ export class WorkerService {
     const parent = this.queue.checkLease(id, lease);
     await this.allowed(parent);
     const tasks = [];
-    for (const task of this.queue.pending(parent.conversation)) {
+    for (const task of this.queue.pendingTasks(parent.conversation)) {
       // Unlike claim, peek leaves a task alone when its room stopped being
       // allowed; cancelling it here would drop a message nobody decided to drop.
       if (task.initiative || !(await this.transport.allowed(task))) continue;
