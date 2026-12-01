@@ -89,7 +89,7 @@ export class WorkerQueue {
   }
   // Queued messages, readable while another task holds the lease, so a running
   // turn can pull a correction into itself instead of answering it separately.
-  pending(conversation?: string): WorkerTask[] {
+  pendingTasks(conversation?: string): WorkerTask[] {
     return this.list('queued').filter(task => !conversation || task.conversation === conversation);
   }
   absorb(id: string, parent: WorkerTask): WorkerTask {
