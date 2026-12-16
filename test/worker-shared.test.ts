@@ -393,6 +393,29 @@ test('the worker marks a message as sent to the model, and only with a known pha
   await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
 });
 
+test('a synthetic notice is acknowledged without a reaction to its invented event', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$wake-source', 'do it'));
+  const leased = (await f.worker.claim())!;
+  const source = f.queue.checkLease(leased.id, leased.lease!);
+  // Пробуждение initiative несёт синтетический event_id, которого нет на homeserver:
+  // реакция на него отклоняется M_UNKNOWN, поэтому signal отвечает без реакции.
+  const wake = workerInitiative(source, 'wake note', '$worker-initiative-test', bot, f.links);
+  const added = f.queue.enqueueInitiative(wake, 60_000);
+  await f.worker.complete(source.id, source.lease!, { text: 'NO_REPLY' });
+  const marked: string[] = [];
+  const service = new WorkerService(f.queue, join(f.dir, 'synthetic-signals'), 100, {
+    initiative: { intervalMs: 60_000, prepare: (source, text, id) => workerInitiative(source, text, id, bot, f.links) },
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async marked_task => { marked.push(marked_task.event.event_id!); },
+  });
+  t.after(() => service.stop());
+  const task = (await service.claim())!;
+  assert.equal(task.id, added.id);
+  assert.deepEqual(await service.signal(task.id, task.lease!, 'sent_to_model'), { marked: false, phase: 'sent_to_model' });
+  assert.deepEqual(marked, []);
+});
+
 test('progress updates are bounded per task', async t => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'progress-bound-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
