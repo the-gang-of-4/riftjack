@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { WorkerError, WorkerQueue, type WorkerTask, type WorkerFile } from './worker-queue.js';
+import { NOTICE } from './bridge.js';
 import { readOutgoing, safeName, type IncomingAttachment } from './media.js';
 
 // Сообщение, на которое отвечает собеседник: без него реплай на картинку или на
@@ -282,6 +283,11 @@ export class WorkerService {
     if (phase !== 'sent_to_model') throw new WorkerError(400, 'Unknown signal phase.');
     if (!task.event.event_id) throw new WorkerError(409, 'This task has no event to mark.');
     if (!this.transport.signal) throw new WorkerError(403, 'Activity reactions are not configured.');
+    // Служебные события (restart, initiative, timer, background) живут только в
+    // очереди: homeserver не знает их выдуманный id, и реакция-отношение к нему
+    // отклоняется с M_UNKNOWN «Can't send relation to unknown event». Отвечаем
+    // marked:false без реакции — помечать на сервере нечего.
+    if (task.event.content?.[NOTICE]) return { marked: false, phase };
     await this.transport.signal(task);
     this.queue.checkLease(id, lease);
     return { marked: true, phase, eventId: task.event.event_id };
