@@ -493,8 +493,7 @@ async function main() {
       send: (room, eventId, key) => client.sendRawEvent(room, 'm.reaction', {
         'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key },
       }),
-      remove: (room, eventId) => client.redactEvent(room, eventId),
-    }, linkedAgent?.home, config.turnReactionsPersist);
+    }, linkedAgent?.home);
     const turnStarted = () => turnReaction.started();
     // 👀 means "this message is with the model now". The worker signals it, so the
     // marker tracks the model call rather than the moment the task was claimed.

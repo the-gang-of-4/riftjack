@@ -520,30 +520,37 @@ Files are kept under each bot’s workspace in `.matrix-media/`, in separate inc
 
 ## Task activity indicator
 
-After a successful agent turn, Riftjack adds a 🟦 reaction to the last message
-sent by that turn, including attachments and messages sent through room tools.
-For an agent with a linked private home room, it also marks the last agent
-message in that home, so its idle status remains visible there after a shared
-room reply. A reply in the home gets just one marker. If no home reply has been
-recorded yet, only the reply room is marked; no extra message is created.
+Riftjack marks turn activity with reactions and never removes them: markers
+are history. When a human message is handed to the model, Riftjack adds 👀 to
+that message; a correction absorbed into a running turn gets its own 👀.
+Synthetic notices (restarts, initiatives, timers) are not human messages and
+get no marker. After the final response of a turn is delivered, Riftjack adds
+⬜ to that response, including attachments and messages sent through room
+tools. For an agent with a linked private home room, a reply in a shared
+conversation also marks the last agent message in that home, so the completion
+is visible there too. A reply in the home gets just one marker. If no home
+reply has been recorded yet, only the reply room is marked; no extra message
+is created.
 
-Riftjack removes both reactions before the agent starts its next task, in any
-linked room. Queued follow-ups do not get intermediate markers. Reaction IDs
-and the last home reply are saved across connector restarts. The home is checked
-to still be an authorized private room before a mirrored reaction is sent.
+Markers accumulate: a later turn adds new reactions without touching earlier
+ones, and a restart replays no cleanup. The last home reply is saved across
+connector restarts so a shared-room completion can still mirror it; the home
+is checked to still be an authorized private room before a mirrored reaction
+is sent. A new turn cancels marker sends that have not been dispatched yet, so
+a stale ⬜ cannot land after the next task started; a reaction already
+delivered stays in the room.
 
-The marker appears after final delivery. It means the agent is idle, not that
-its broader task is finished. A silent turn with no messages, a failed or
-cancelled turn, and local commands receive no marker. Service notices and
+The ⬜ appears after final delivery. It means the turn's reply was delivered,
+not that the broader objective is finished. A silent turn with no messages, a
+failed or cancelled turn, and local commands receive no ⬜. Service notices and
 confirmation prompts are not targets. Matrix reaction updates are best-effort:
-a network failure can leave a stale marker until the next attempt, but does not
-replay a reply or prevent a task from running. Grok workers clear the marker
-before receiving a task and add one after final delivery only when their queue
-has no outstanding tasks. Reactions from versions that did not save their IDs
-are left in the room history.
+a network failure can leave a marker missing, but does not replay a reply or
+prevent a task from running. Grok workers signal 👀 when they hand the task to
+the model and receive ⬜ after final delivery only when their queue has no
+outstanding tasks.
 
-Set `TURN_COMPLETION_REACTIONS=false` in the instance `.env` to disable these
-reactions for all bots, then restart Riftjack. The default is `true`; there is
+Set `TURN_COMPLETION_REACTIONS=false` in the instance `.env` to disable both
+markers for all bots, then restart Riftjack. The default is `true`; there is
 no per-bot override.
 
 For Codex, Claude and Bot Manager, “typing” means the bot is processing a request
