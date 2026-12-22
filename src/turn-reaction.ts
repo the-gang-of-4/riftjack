@@ -32,6 +32,15 @@ export class TurnReaction {
     return task;
   }
 
+  // An already-placed annotation is success: a repeated signal or a mirrored home
+  // marker must not turn a prior 👀/⬜ into a failure that retries storm the server.
+  private async mark(room: string, eventId: string, key: string): Promise<void> {
+    try { await this.transport.send(room, eventId, key); }
+    catch (error) {
+      if ((error as { errcode?: string })?.errcode !== 'M_DUPLICATE_ANNOTATION') throw error;
+    }
+  }
+
   started(): Promise<void> {
     ++this.revision;
     return this.serialize(async () => {});
@@ -41,7 +50,7 @@ export class TurnReaction {
     const revision = this.revision;
     return this.serialize(async () => {
       if (revision !== this.revision || !(await allowed(room)) || revision !== this.revision) return;
-      await this.transport.send(room, eventId, THINKING_KEY);
+      await this.mark(room, eventId, THINKING_KEY);
     });
   }
 
@@ -56,7 +65,7 @@ export class TurnReaction {
         if (revision !== this.revision) break;
         if (!(await allowed(target.room))) continue;
         if (revision !== this.revision) break;
-        await this.transport.send(target.room, target.eventId, COMPLETED_KEY);
+        await this.mark(target.room, target.eventId, COMPLETED_KEY);
       }
     });
   }

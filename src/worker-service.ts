@@ -3,8 +3,15 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { WorkerError, WorkerQueue, type WorkerTask, type WorkerFile } from './worker-queue.js';
-import { NOTICE } from './bridge.js';
+import { NOTICE, AGENT_TRIGGER } from './bridge.js';
 import { readOutgoing, safeName, type IncomingAttachment } from './media.js';
+
+// A thread is identified by the root event its messages relate to; top-level
+// messages have no thread. Steering must stay inside one thread.
+function threadKey(event: WorkerTask['event']): string | undefined {
+  const rel = event.content?.['m.relates_to'];
+  return rel?.rel_type === 'm.thread' && typeof rel.event_id === 'string' ? rel.event_id : undefined;
+}
 
 export type WorkerTransport = {
   initiative?: { intervalMs: number; prepare: (source: WorkerTask, text: string, eventId: string) => WorkerTask };
@@ -21,7 +28,7 @@ export type WorkerTransport = {
   rooms?: (task: WorkerTask, request: unknown, signal: AbortSignal, guard: () => Promise<void>, outbox: string) => Promise<string>;
   progress?: (task: WorkerTask, text: string, part: number, notice: boolean, replaceEventId?: string) => Promise<string | void>;
   roomTitle?: (task: WorkerTask) => Promise<string | undefined>;
-  signal?: (task: WorkerTask) => Promise<void>;
+  signal?: (task: WorkerTask) => Promise<boolean | void>;
   report: (error: unknown) => void;
 };
 export class WorkerService {
@@ -87,6 +94,9 @@ export class WorkerService {
         // ever sees ids; resolve it here (the transport caches) and hand it over.
         let roomName: string | undefined;
         try { roomName = await this.transport.roomTitle?.(task); } catch (error) { this.transport.report(error); }
+        // The lookup may outlive the worker's connection; recheck so the catch
+        // below releases the lease instead of blocking the inbox until expiry.
+        signal?.throwIfAborted();
         this.queue.checkLease(task.id, task.lease!);
         return { id: task.id, room: task.room, type: task.context?.type ?? 'private', agents: task.context?.agents ?? [], conversation: task.conversation, sender: task.event.sender,
           text: task.prompt ?? task.event.content?.body ?? '', hasAttachment: !!task.event.content?.file,
@@ -210,7 +220,16 @@ export class WorkerService {
     if (request.action === 'list' || request.action === 'status') await guard();
     return result;
   }
-  // Queued messages of the leased task's own conversation. Requiring the lease
+  // A turn belongs to one room and one thread. Only a plain human message from
+  // that same room/thread can be steered into it; rooms stay isolated. Attachments,
+  // peer mentions and synthetic notices always get their own turns.
+  private steerable(parent: WorkerTask, task: WorkerTask): boolean {
+    if (task.initiative || task.event.content?.file) return false;
+    if (task.event.content?.[AGENT_TRIGGER] || task.event.content?.[NOTICE]) return false;
+    return task.room === parent.room && task.conversation === parent.conversation
+      && threadKey(task.event) === threadKey(parent.event);
+  }
+  // Queued messages of the leased task's own room and thread. Requiring the lease
   // keeps a running turn from reading rooms it is not working on.
   async pending(id: string, lease: string) {
     const parent = this.queue.checkLease(id, lease);
@@ -219,11 +238,12 @@ export class WorkerService {
     for (const task of this.queue.pendingTasks(parent.conversation)) {
       // Unlike claim, peek leaves a task alone when its room stopped being
       // allowed; cancelling it here would drop a message nobody decided to drop.
-      if (task.initiative || !(await this.transport.allowed(task))) continue;
+      if (!this.steerable(parent, task) || !(await this.transport.allowed(task))) continue;
       tasks.push({ id: task.id, conversation: task.conversation, room: task.room, sender: task.event.sender,
         created: task.created, eventId: task.event.event_id, hasAttachment: !!task.event.content?.file,
         text: task.prompt ?? task.event.content?.body ?? '' });
     }
+    this.queue.checkLease(id, lease);
     return { conversation: parent.conversation, tasks };
   }
   async absorb(id: string, lease: string, target: unknown) {
@@ -231,7 +251,7 @@ export class WorkerService {
     await this.allowed(parent);
     if (typeof target !== 'string' || !/^[a-f0-9-]{36}$/.test(target)) throw new WorkerError(400, 'Supply the queued task id to absorb.');
     const queued = this.queue.get(target);
-    if (queued.initiative) throw new WorkerError(400, 'A worker initiative cannot be absorbed.');
+    if (!this.steerable(parent, queued)) throw new WorkerError(409, 'Only a plain queued message in the same room and thread can be absorbed into the running turn.');
     if (!(await this.transport.allowed(queued))) throw new WorkerError(403, 'Task access or room privacy changed.');
     this.queue.checkLease(id, lease);
     const task = this.queue.absorb(target, parent);
@@ -272,20 +292,22 @@ export class WorkerService {
     if (phase !== 'sent_to_model') throw new WorkerError(400, 'Unknown signal phase.');
     if (!task.event.event_id) throw new WorkerError(409, 'This task has no event to mark.');
     if (!this.transport.signal) throw new WorkerError(403, 'Activity reactions are not configured.');
-    // Служебные события (restart, initiative, timer, background) живут только в
-    // очереди: homeserver не знает их выдуманный id, и реакция-отношение к нему
-    // отклоняется с M_UNKNOWN «Can't send relation to unknown event». Отвечаем
-    // marked:false без реакции — помечать на сервере нечего.
-    if (task.event.content?.[NOTICE]) return { marked: false, phase };
-    await this.transport.signal(task);
+    // Служебные события (restart, initiative, timer, background) и peer-mentions
+    // живут только в очереди: homeserver не знает их выдуманный id, и реакция-
+    // отношение к нему отклоняется с M_UNKNOWN. Отвечаем marked:false без реакции.
+    if (task.event.content?.[NOTICE] || task.event.content?.[AGENT_TRIGGER]) return { marked: false, phase };
+    const marked = await this.transport.signal(task);
     this.queue.checkLease(id, lease);
-    return { marked: true, phase, eventId: task.event.event_id };
+    return { marked: marked !== false, phase, eventId: task.event.event_id };
   }
   async deliver() {
     if (this.delivering || this.stopped) return;
     this.delivering = true;
     try {
       for (const pending of this.queue.list('replied')) {
+        // An absorbed correction is answered by its parent turn; never deliver it
+        // before the parent reply is durable.
+        if (pending.absorbed && pending.parentId && this.queue.get(pending.parentId).status !== 'delivered') continue;
         try {
           await this.allowed(pending);
           if (!pending.delivery) this.queue.prepare(pending.id, await diagnosticOperation({ operation: 'worker.prepare', task: pending.id, taskAttempt: pending.attempt }, () => this.transport.prepare(pending)));

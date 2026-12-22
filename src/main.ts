@@ -497,12 +497,11 @@ async function main() {
     const turnStarted = () => turnReaction.started();
     // 👀 means "this message is with the model now". The worker signals it, so the
     // marker tracks the model call rather than the moment the task was claimed.
+    // thinking only ever marks the task's own room, so there is no home target.
     const turnThinking = (room: string, eventId: string, sender: string) =>
       turnReaction.thinking(room, eventId, async target => {
         if (!config.turnCompletionReactions || stopping || restart.pending) return false;
-        const permitted = target === room ? await privateRoom(target, sender)
-          : !!linkedAgent && await isPrivateRoom(client, target, account.userId, linkedAgent.owner, authorized);
-        return permitted && !stopping && !restart.pending;
+        return await privateRoom(target, sender) && !stopping && !restart.pending;
       });
     const turnCompleted = (room: string, eventId: string, sender: string, idle = () => bridge instanceof Bridge && !bridge.pendingTurns) =>
       turnReaction.completed(room, eventId, async target => {
@@ -575,33 +574,35 @@ async function main() {
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
         progress: async (task, text, part, notice, replaceEventId) => {
-          if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
+          // Revalidate lease and room access at dispatch and on every retry, so a
+          // progress message queued behind a cancel is skipped, not sent after it.
+          const authorize = async () => {
+            if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
+          };
+          const stillPending = () => { try { queue.checkLease(task.id, task.lease!); return true; } catch { return false; } };
           const relation = task.event.content?.['m.relates_to'];
           const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
             ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
           const parts = replyContent(text, true, false, notice ? 'm.notice' : 'm.text');
+          if (replaceEventId && parts.length === 1) {
+            // Правка одного события: комната видит живую строку статуса. Редактируем
+            // только одно-событийный статус; длинный — ниже, новым сообщением.
+            const first = parts[0] as Record<string, unknown>;
+            const edit = { msgtype: first.msgtype, body: '* ' + String(first.body ?? ''), 'm.new_content': first,
+              'm.relates_to': { rel_type: 'm.replace', event_id: replaceEventId } };
+            return await client.sendHandoffTransaction(task.room, edit, queue.transaction(task.id, 1000 + part * 100), authorize, stillPending);
+          }
           if (replaceEventId) {
-            // Правка одного и того же события: комната видит живую строку статуса,
-            // а не транскрипт каждого шага.
-            const first = parts[0] as Record<string, unknown> | undefined;
-            if (!first) return undefined;
-            const edit = await client.crypto.encryptRoomEvent(task.room, 'm.room.message', {
-              msgtype: first.msgtype, body: '* ' + String(first.body ?? ''), 'm.new_content': first,
-              'm.relates_to': { rel_type: 'm.replace', event_id: replaceEventId },
-            });
-            const edited = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
-              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100)), null, edit);
-            return edited.event_id as string;
+            // A multi-part status cannot be edited in place without leaving stale
+            // text; post it fresh and start a new live line instead.
+            queue.setProgressEvent(task.id, task.lease!, undefined);
           }
           let eventId: string | undefined;
           for (const [index, content] of parts.entries()) {
-            const encrypted = await client.crypto.encryptRoomEvent(task.room, 'm.room.message',
-              { ...content, 'm.relates_to': replyRelation(thread, undefined) });
             // Progress transactions live above the reply's range, so retrying a
             // progress message cannot collide with the final answer.
-            const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) +
-              '/send/m.room.encrypted/' + encodeURIComponent(queue.transaction(task.id, 1000 + part * 100 + index)), null, encrypted);
-            eventId = result.event_id as string;
+            eventId = await client.sendHandoffTransaction(task.room, { ...content, 'm.relates_to': replyRelation(thread, undefined) },
+              queue.transaction(task.id, 1000 + part * 100 + index), authorize, stillPending);
           }
           return eventId;
         },
@@ -624,7 +625,11 @@ async function main() {
           return result.event_id as string;
         },
         roomTitle,
-        signal: async task => { await turnThinking(task.room, task.event.event_id!, task.event.sender!); },
+        signal: async task => {
+          if (!config.turnCompletionReactions) return false;
+          await turnThinking(task.room, task.event.event_id!, task.event.sender!);
+          return true;
+        },
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,
           () => !queue.list().some(task => ['queued', 'leased', 'replied'].includes(task.status))),

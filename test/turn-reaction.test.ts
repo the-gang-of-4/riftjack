@@ -199,3 +199,14 @@ test('a failed send propagates without cleanup, and the next turn still marks it
   await reaction.completed('!room:test', '$next', allowed);
   assert.deepEqual(sent, ['!room:test $next']);
 });
+
+test('a duplicate annotation is success: repeated signals do not fail or storm', async t => {
+  const { state } = fixture(t); const sent: string[] = [];
+  const reaction = new TurnReaction(state, '@bot:test', {
+    send: async (room, id, key) => { sent.push(`${room} ${id} ${key}`); throw Object.assign(new Error('duplicate'), { errcode: 'M_DUPLICATE_ANNOTATION' }); },
+  });
+  await reaction.thinking('!room:test', '$question', allowed);
+  await reaction.thinking('!room:test', '$question', allowed);
+  await reaction.completed('!room:test', '$reply', allowed);
+  assert.deepEqual(sent, ['!room:test $question 👀', '!room:test $question 👀', '!room:test $reply ⬜']);
+});

@@ -330,7 +330,7 @@ test('cross-room attachment bytes are withheld if target access changes after do
   await assert.rejects(service.rooms(task.id, task.lease!, { action: 'receive_attachment', room, event_id: '$image' }), /destination access/);
 });
 
-test('a running turn pulls a queued correction of its own conversation into itself', async t => {
+test('a running turn pulls a queued correction of its own room into itself', async t => {
   const f = fixture(t);
   await f.inbox.handle(home, event('$first', 'first question'));
   const task = (await f.worker.claim())!;
@@ -342,18 +342,96 @@ test('a running turn pulls a queued correction of its own conversation into itse
   assert.equal(listed[0].eventId, '$correction'); assert.match(listed[0].text, /approach X/);
   const absorbed = await f.worker.absorb(task.id, task.lease!, listed[0].id);
   assert.equal(absorbed.status, 'leased'); assert.equal(absorbed.lease, task.lease);
-  assert.equal(absorbed.eventId, '$correction'); assert.match(absorbed.text, /approach X/);
+  assert.equal(f.queue.get(absorbed.id).parentId, task.id);
   assert.equal((await f.worker.pending(task.id, task.lease!)).tasks.length, 0);
-  // The turn that absorbed it answers for both, so its own reply stays silent.
-  await f.worker.complete(absorbed.id, absorbed.lease!, { text: 'NO_REPLY' });
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, task.id), /cannot absorb itself/);
+  await assert.rejects(f.worker.absorb(task.id, task.lease!, 'not-a-task'), /queued task id/);
+  // The turn answers for both: the parent reply is delivered and the correction
+  // is closed silently with it, never delivered on its own.
+  await f.worker.complete(task.id, task.lease!, { text: 'the answer' });
   while (f.worker.busy) await new Promise(r => setTimeout(r, 1));
+  assert.equal(f.queue.get(task.id).status, 'delivered');
   const stored = f.queue.get(absorbed.id);
-  assert.equal(stored.status, 'delivered'); assert.equal(f.sent, 0);
+  assert.equal(stored.status, 'delivered'); assert.equal(stored.response!.text, 'NO_REPLY');
+  assert.equal(f.sent, 1);
   assert.deepEqual(await prepareWorkerReply(stored, bot, f.links, { authorize: async () => {},
     file: async () => assert.fail(), encrypt: async () => assert.fail() }), []);
   await assert.rejects(f.worker.pending(task.id, 'stale'), /Lease expired/);
-  await assert.rejects(f.worker.absorb(task.id, task.lease!, task.id), /cannot absorb itself/);
-  await assert.rejects(f.worker.absorb(task.id, task.lease!, 'not-a-task'), /queued task id/);
+});
+
+test('steering is isolated to the turn room and thread', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$root', 'question'));
+  const task = (await f.worker.claim())!;
+  // Permissive access so eligibility (room/thread), not authorization, is the filter.
+  const service = new WorkerService(f.queue, join(f.dir, 'iso'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+  });
+  t.after(() => service.stop());
+  // A linked room shares the conversation value but is a different room.
+  const other = f.queue.enqueue(room, event('$other-room', 'elsewhere'), task.conversation);
+  // Same room, different thread.
+  const threaded = f.queue.enqueue(home, { ...event('$threaded', 'in a thread'),
+    content: { msgtype: 'm.text', body: 'in a thread', 'm.relates_to': { rel_type: 'm.thread', event_id: '$root' } } }, task.conversation);
+  assert.equal((await service.pending(task.id, task.lease!)).tasks.length, 0);
+  await assert.rejects(service.absorb(task.id, task.lease!, other.id), /same room and thread/);
+  await assert.rejects(service.absorb(task.id, task.lease!, threaded.id), /same room and thread/);
+  // A plain same-room, same-thread message is steerable.
+  const plain = f.queue.enqueue(home, event('$plain', 'correction'), task.conversation);
+  assert.equal((await service.pending(task.id, task.lease!)).tasks.length, 1);
+  await service.absorb(task.id, task.lease!, plain.id);
+});
+
+test('attachments, peer mentions and notices are never steered', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$q', 'question'));
+  const task = (await f.worker.claim())!;
+  const service = new WorkerService(f.queue, join(f.dir, 'elig'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+  });
+  t.after(() => service.stop());
+  const attach = f.queue.enqueue(home, { ...event('$attach'),
+    content: { msgtype: 'm.file', body: 'file', file: { url: 'mxc://test/f' } as any } }, task.conversation);
+  const mention = f.queue.enqueue(home, { ...event('$mention'),
+    content: { msgtype: 'm.text', body: 'peer', [AGENT_TRIGGER]: { agent: peer, event: '$x', events: [] } } }, task.conversation);
+  assert.equal((await service.pending(task.id, task.lease!)).tasks.length, 0);
+  await assert.rejects(service.absorb(task.id, task.lease!, attach.id), /same room and thread/);
+  await assert.rejects(service.absorb(task.id, task.lease!, mention.id), /same room and thread/);
+});
+
+test('absorbed corrections share the turn lease and return to the queue on release', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$lease-q', 'question'));
+  const task = (await f.worker.claim())!;
+  await f.inbox.handle(home, event('$lease-c', 'correction'));
+  const corr = (await f.worker.pending(task.id, task.lease!)).tasks[0];
+  const absorbed = await f.worker.absorb(task.id, task.lease!, corr.id);
+  // Renewing the turn extends the correction so it cannot expire mid-turn.
+  const before = f.queue.get(absorbed.id).leaseUntil!;
+  await new Promise(r => setTimeout(r, 2));
+  await f.worker.renew(task.id, task.lease!);
+  assert.ok(f.queue.get(absorbed.id).leaseUntil! > before);
+  assert.equal(f.queue.get(absorbed.id).leaseUntil, f.queue.get(task.id).leaseUntil);
+  // Releasing the turn returns the correction to the queue as its own turn.
+  await f.worker.release(task.id, task.lease!);
+  const released = f.queue.get(absorbed.id);
+  assert.equal(released.status, 'queued'); assert.equal(released.absorbed, undefined); assert.equal(released.parentId, undefined);
+});
+
+test('an absorbed correction is not delivered before its parent turn', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$order-q', 'question'));
+  const task = (await f.worker.claim())!;
+  await f.inbox.handle(home, event('$order-c', 'correction'));
+  const corr = (await f.worker.pending(task.id, task.lease!)).tasks[0];
+  const absorbed = await f.worker.absorb(task.id, task.lease!, corr.id);
+  await f.worker.complete(absorbed.id, absorbed.lease!, { text: 'NO_REPLY' });
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(f.queue.get(absorbed.id).status, 'replied'); // held until the parent is durable
+  await f.worker.complete(task.id, task.lease!, { text: 'answer' });
+  while (f.worker.busy) await new Promise(r => setTimeout(r, 1));
+  assert.equal(f.queue.get(task.id).status, 'delivered');
+  assert.equal(f.queue.get(absorbed.id).status, 'delivered');
 });
 
 test('claim hands the worker the room display name and survives a failed lookup', async t => {
@@ -362,12 +440,12 @@ test('claim hands the worker the room display name and survives a failed lookup'
   const base = { allowed: async () => true, receive: async () => undefined, prepare: async () => [],
     send: async () => {}, report: () => {} };
   const named = new WorkerService(f.queue, join(f.dir, 'titles-a'), 100,
-    { ...base, roomTitle: async task => task.room === home ? 'Vdd3d' : undefined });
+    { ...base, roomTitle: async task => task.room === home ? 'Project Room' : undefined });
   const broken = new WorkerService(f.queue, join(f.dir, 'titles-b'), 100,
     { ...base, roomTitle: async () => { throw new Error('room state unavailable'); } });
   t.after(() => { named.stop(); broken.stop(); });
   const first = (await named.claim())!;
-  assert.equal(first.roomName, 'Vdd3d');
+  assert.equal(first.roomName, 'Project Room');
   await named.release(first.id, first.lease!);
   // Название — удобство, а не условие работы: сбой поиска не роняет выдачу задачи.
   const second = (await broken.claim())!;
@@ -391,6 +469,34 @@ test('the worker marks a message as sent to the model, and only with a known pha
   assert.deepEqual(marked, ['$mark']);
   await assert.rejects(service.signal(task.id, task.lease!, 'thinking'), /Unknown signal phase/);
   await assert.rejects(service.signal(task.id, 'stale', 'sent_to_model'), /Lease expired/);
+});
+
+test('sent_to_model reports marked:false when reactions are disabled', async t => {
+  const f = fixture(t);
+  await f.inbox.handle(home, event('$off', 'do it'));
+  const task = (await f.worker.claim())!;
+  const disabled = new WorkerService(f.queue, join(f.dir, 'reactions-off'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async () => false,
+  });
+  t.after(() => disabled.stop());
+  assert.deepEqual(await disabled.signal(task.id, task.lease!, 'sent_to_model'),
+    { marked: false, phase: 'sent_to_model', eventId: '$off' });
+});
+
+test('a peer mention is acknowledged without a reaction to its synthetic event', async t => {
+  const f = fixture(t);
+  const mention = { ...event('$mention-task', 'peer'),
+    content: { msgtype: 'm.text', body: 'peer', [AGENT_TRIGGER]: { agent: peer, event: '$x', events: [] } } };
+  f.queue.enqueue(home, mention, 'mention-conversation');
+  const service = new WorkerService(f.queue, join(f.dir, 'peer-signal'), 100, {
+    allowed: async () => true, receive: async () => undefined, prepare: async () => [], send: async () => {}, report: () => {},
+    signal: async () => { assert.fail('Must not react to a synthetic peer mention'); },
+  });
+  t.after(() => service.stop());
+  const task = (await service.claim())!;
+  assert.deepEqual(await service.signal(task.id, task.lease!, 'sent_to_model'),
+    { marked: false, phase: 'sent_to_model' });
 });
 
 test('a synthetic notice is acknowledged without a reaction to its invented event', async t => {
