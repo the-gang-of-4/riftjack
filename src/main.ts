@@ -490,12 +490,19 @@ async function main() {
     const confirmationJobs = background ? createConfirmationJobs(join(dir, 'confirmations.json'), approvalOptions) : undefined;
     const detachedJobs = detached ? createRunApprovalJobs(join(dir, 'run-approvals.json'), approvalOptions, detached) : undefined;
     const turnReaction = new TurnReaction(state, account.userId, {
-      send: (room, eventId) => client.sendRawEvent(room, 'm.reaction', {
-        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key: '🟦' },
+      send: (room, eventId, key) => client.sendRawEvent(room, 'm.reaction', {
+        'm.relates_to': { rel_type: 'm.annotation', event_id: eventId, key },
       }),
-      remove: (room, eventId) => client.redactEvent(room, eventId),
     }, linkedAgent?.home);
     const turnStarted = () => turnReaction.started();
+    // 👀 means "this message is with the model now". The worker signals it, so the
+    // marker tracks the model call rather than the moment the task was claimed.
+    // thinking only ever marks the task's own room, so there is no home target.
+    const turnThinking = (room: string, eventId: string, sender: string) =>
+      turnReaction.thinking(room, eventId, async target => {
+        if (!config.turnCompletionReactions || stopping || restart.pending) return false;
+        return await privateRoom(target, sender) && !stopping && !restart.pending;
+      });
     const turnCompleted = (room: string, eventId: string, sender: string, idle = () => bridge instanceof Bridge && !bridge.pendingTurns) =>
       turnReaction.completed(room, eventId, async target => {
         if (!config.turnCompletionReactions || stopping || restart.pending || !idle()) return false;
@@ -515,6 +522,18 @@ async function main() {
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new PublicError('Invalid Grok worker token file.');
       const workerLinks = linkedAgent ? links : undefined;
       const receipts = new DeliveryReceipts(join(workerDir, 'room-receipts.json'));
+      // The worker sees room ids only; a display name is what the human calls the
+      // room. Cached per room so claiming does not re-read state every message.
+      const roomNames = new Map<string, { name: string | undefined; at: number }>();
+      const roomTitle = async (task: import('./worker-queue.js').WorkerTask) => {
+        const cached = roomNames.get(task.room);
+        if (cached && Date.now() - cached.at < 600_000) return cached.name;
+        const state = await client.getRoomState(task.room);
+        const raw = state.find(e => e.type === 'm.room.name' && e.state_key === '')?.content?.name;
+        const name = typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 200) : undefined;
+        roomNames.set(task.room, { name, at: Date.now() });
+        return name;
+      };
       const workerAllowed = (task: import('./worker-queue.js').WorkerTask) => workerTaskAllowed(task, {
         bot: account.userId, links: workerLinks, state, stopping: () => stopping || restart.pending, allowed: privateRoom,
       });
@@ -554,6 +573,39 @@ async function main() {
             key: context.key, session: task.context!.session, thread: relation?.rel_type === 'm.thread' ? relation.event_id : undefined }, 'rooms'),
             config.maxMediaBytes)(input, signal, outbox);
         } : undefined,
+        progress: async (task, text, part, notice, replaceEventId) => {
+          // Revalidate lease and room access at dispatch and on every retry, so a
+          // progress message queued behind a cancel is skipped, not sent after it.
+          const authorize = async () => {
+            if (!(await workerAllowed(task))) throw new PublicError('Worker progress withheld because access or room privacy changed.');
+          };
+          const stillPending = () => { try { queue.checkLease(task.id, task.lease!); return true; } catch { return false; } };
+          const relation = task.event.content?.['m.relates_to'];
+          const thread = relation?.rel_type === 'm.thread' && typeof relation.event_id === 'string'
+            ? { rel_type: 'm.thread', event_id: relation.event_id } : undefined;
+          const parts = replyContent(text, true, false, notice ? 'm.notice' : 'm.text');
+          if (replaceEventId && parts.length === 1) {
+            // Правка одного события: комната видит живую строку статуса. Редактируем
+            // только одно-событийный статус; длинный — ниже, новым сообщением.
+            const first = parts[0] as Record<string, unknown>;
+            const edit = { msgtype: first.msgtype, body: '* ' + String(first.body ?? ''), 'm.new_content': first,
+              'm.relates_to': { rel_type: 'm.replace', event_id: replaceEventId } };
+            return await client.sendHandoffTransaction(task.room, edit, queue.transaction(task.id, 1000 + part * 100), authorize, stillPending);
+          }
+          if (replaceEventId) {
+            // A multi-part status cannot be edited in place without leaving stale
+            // text; post it fresh and start a new live line instead.
+            queue.setProgressEvent(task.id, task.lease!, undefined);
+          }
+          let eventId: string | undefined;
+          for (const [index, content] of parts.entries()) {
+            // Progress transactions live above the reply's range, so retrying a
+            // progress message cannot collide with the final answer.
+            eventId = await client.sendHandoffTransaction(task.room, { ...content, 'm.relates_to': replyRelation(thread, undefined) },
+              queue.transaction(task.id, 1000 + part * 100 + index), authorize, stillPending);
+          }
+          return eventId;
+        },
         receive: task => task.event.content?.file ? media.receive(task.event.content, task.conversation, AbortSignal.timeout(60_000), async () => {
           if (!(await workerAllowed(task))) throw new PublicError('Worker attachment withheld because access or room privacy changed.');
         }) : Promise.resolve(undefined),
@@ -571,6 +623,12 @@ async function main() {
           if (!(await workerAllowed(task))) throw new PublicError('Worker reply withheld because access or room privacy changed.');
           const result = await client.doRequest('PUT', '/_matrix/client/v3/rooms/' + encodeURIComponent(task.room) + '/send/m.room.encrypted/' + encodeURIComponent(transaction), null, encrypted);
           return result.event_id as string;
+        },
+        roomTitle,
+        signal: async task => {
+          if (!config.turnCompletionReactions) return false;
+          await turnThinking(task.room, task.event.event_id!, task.event.sender!);
+          return true;
         },
         started: turnStarted,
         completed: (task, eventId) => turnCompleted(task.room, eventId, task.event.sender!,

@@ -10,7 +10,7 @@ export type Pending = { room: string; event: MatrixEvent; feedback: boolean };
 export type QuotaScope = { key: string; session?: string };
 type Recoverable = Pending & { attempted: boolean; admitted?: boolean; quota?: QuotaScope; requestedQuotaCheck?: true };
 type TurnReactionState = { room: string; eventId: string };
-type Data = { quotaRetryAt?: Record<string, number>; turnReactions?: Record<string, TurnReactionState | TurnReactionState[]>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
+type Data = { quotaRetryAt?: Record<string, number>; homeReplies?: Record<string, TurnReactionState>; version: 1; sessions: Record<string, Session>; seen: string[]; pending?: Record<string, Pending[]>; messages?: Record<string, Recoverable[]>; messageSince?: Record<string, number>; roomHeads?: Record<string, Record<string, string>> };
 
 export class State {
   private data: Data;
@@ -21,16 +21,10 @@ export class State {
     if (this.data.version !== 1 || !this.data.sessions || !Array.isArray(this.data.seen)) {
       throw new Error('Invalid state file. Restore it from a backup before restarting.');
     }
+    // Turn markers are history now: nothing is tracked for removal, so legacy
+    // removal receipts from older versions are dropped on load.
+    delete (this.data as { turnReactions?: unknown }).turnReactions;
     this.committed = JSON.stringify(this.data);
-  }
-  turnReactions(bot: string): TurnReactionState[] {
-    const markers = this.data.turnReactions?.[bot];
-    return (Array.isArray(markers) ? markers : markers ? [markers] : []).map(marker => ({ ...marker }));
-  }
-  saveTurnReactions(bot: string, markers: TurnReactionState[]) {
-    if (markers.length) (this.data.turnReactions ??= {})[bot] = markers;
-    else if (this.data.turnReactions) delete this.data.turnReactions[bot];
-    this.save();
   }
   homeReply(bot: string): TurnReactionState | undefined {
     const reply = this.data.homeReplies?.[bot];

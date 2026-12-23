@@ -20,13 +20,17 @@ export type WorkerTask = {
   context?: { room: string; type: 'private' | 'shared'; agents: string[]; key: string; session: string; binding: string };
   prompt?: string; roomOperations?: string[];
   initiative?: boolean;
+  // Set when a running turn pulled this message into itself instead of leaving
+  // it for a separate turn; such a task is closed with a silent NO_REPLY.
+  absorbed?: boolean; parentId?: string; progressCount?: number; progressEventId?: string;
 };
 
 // One database per bot; only the connector opens it. A committed enqueue precedes
 // the Matrix sync checkpoint. Replies and outbound transaction IDs survive restarts.
 export class WorkerQueue {
   private db: DatabaseSync;
-  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000) {
+  constructor(file: string, private now = Date.now, readonly leaseMs = 300_000,
+    readonly progressLimit = 2000) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     try {
@@ -89,6 +93,35 @@ export class WorkerQueue {
     if (task.prompt === undefined) { task.prompt = prompt; this.save(task); }
     return task.prompt;
   }
+  // Queued messages, readable while another task holds the lease, so a running
+  // turn can pull a correction into itself instead of answering it separately.
+  pendingTasks(conversation?: string): WorkerTask[] {
+    return this.list('queued').filter(task => !conversation || task.conversation === conversation);
+  }
+  absorb(id: string, parent: WorkerTask): WorkerTask {
+    const task = this.get(id);
+    if (task.id === parent.id) throw new WorkerError(400, 'A task cannot absorb itself.');
+    if (task.status !== 'queued') throw new WorkerError(409, 'Only a queued task can be absorbed into the running turn.');
+    // The absorbed task shares the running turn's lease, so it cannot be claimed
+    // separately; if that lease lapses, both return to the queue together.
+    task.status = 'leased'; task.lease = parent.lease; task.leaseUntil = parent.leaseUntil;
+    task.attempt++; task.absorbed = true; task.parentId = parent.id; this.save(task);
+    return task;
+  }
+  progressPart(id: string, lease: string): number {
+    const task = this.checkLease(id, lease);
+    const part = (task.progressCount ?? 0) + 1;
+    // Status lines edit one message, so this counts updates rather than messages:
+    // enough for every step of a multi-hour turn plus the worker's heartbeats.
+    if (part > this.progressLimit) throw new WorkerError(400, 'Progress message limit reached for this task.');
+    task.progressCount = part; this.save(task);
+    return part;
+  }
+  setProgressEvent(id: string, lease: string, eventId: string | undefined) {
+    const task = this.checkLease(id, lease);
+    if (eventId === undefined) delete task.progressEventId; else task.progressEventId = eventId;
+    this.save(task);
+  }
   hasEvent(eventId: string) { return !!this.db.prepare('SELECT id FROM jobs WHERE event_id = ?').get(eventId); }
   get pending(): boolean {
     return !!this.db.prepare("SELECT id FROM jobs WHERE status IN ('queued', 'leased', 'replied') LIMIT 1").get();
@@ -113,7 +146,11 @@ export class WorkerQueue {
     return task;
   }
   renew(id: string, lease: string): WorkerTask {
-    const task = this.checkLease(id, lease); task.leaseUntil = this.now() + this.leaseMs; this.save(task); return task;
+    const task = this.checkLease(id, lease); const until = this.now() + this.leaseMs;
+    task.leaseUntil = until; this.save(task);
+    // Absorbed corrections share the turn's lease and must not expire mid-turn.
+    for (const child of this.list('leased')) if (child.parentId === id) { child.leaseUntil = until; this.save(child); }
+    return task;
   }
   cacheAttachment(id: string, lease: string, attachment: IncomingAttachment) {
     const task = this.checkLease(id, lease);
@@ -121,6 +158,11 @@ export class WorkerQueue {
   }
   release(id: string, lease: string) {
     const task = this.checkLease(id, lease); task.status = 'queued'; delete task.lease; delete task.leaseUntil; this.save(task);
+    // Releasing the turn returns its absorbed corrections to the queue as their
+    // own turns; they must not linger leased and block new claims until expiry.
+    if (!task.absorbed) for (const child of this.list('leased')) if (child.parentId === id) {
+      child.status = 'queued'; delete child.lease; delete child.leaseUntil; delete child.parentId; delete child.absorbed; this.save(child);
+    }
   }
   complete(id: string, lease: string, text: string, files: WorkerFile[]): WorkerTask {
     const task = this.get(id), response = { text, files };
@@ -142,6 +184,12 @@ export class WorkerQueue {
     task.delivery.next++;
     if (task.delivery.next === task.delivery.events.length) task.status = 'delivered';
     this.save(task);
+    // The turn answers for its absorbed corrections: close them silently once the
+    // parent reply is durable, so a crash cannot deliver a correction before the
+    // turn that was supposed to answer it.
+    if (task.status === 'delivered' && !task.absorbed) for (const child of this.list('leased')) if (child.parentId === id) {
+      child.response = { text: 'NO_REPLY', files: [] }; child.status = 'delivered'; this.save(child);
+    }
   }
   cancel(id: string) {
     const task = this.get(id);

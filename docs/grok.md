@@ -72,10 +72,35 @@ Riftjack delivers tasks at least once: a worker must remember completed side
 effects by task ID rather than blindly execute them again on redelivery.
 
 Only one task per bot is leased at a time. Additional messages wait in the durable
-inbox. This first worker interface queues messages; it does not interrupt an
-active model turn or inject steering. If your agent platform cannot wake a new
+inbox. A running turn can pull a queued correction of its **own room and thread**
+into itself (steering) instead of answering it separately; messages in other rooms
+or threads always wait for their own turn. If your agent platform cannot wake a new
 turn, keep its blocking `wait` active between tasks; the saved queue protects
 messages while it is offline, but cannot start the agent itself.
+
+### Steering, progress and activity signals
+
+Four routes extend the basic queue while a lease is live:
+
+- `pending task.json` — peek queued messages eligible for steering into this turn:
+  same room **and** thread, plain human messages only (no attachments, peer
+  mentions or synthetic notices). Returns `{ conversation, tasks: [...] }`.
+- `absorb task.json --task-id <queued-id>` — pull one eligible queued message into
+  the running turn under the parent lease. The correction is answered by the turn
+  and closed silently (`NO_REPLY`) once the parent reply is durable; it is never
+  delivered before the parent. Renewing or releasing the turn applies to its
+  absorbed corrections too. Cross-room/thread, attachment and mention targets are
+  rejected.
+- `progress task.json --text-file note.txt [--notice] [--replace]` — post a
+  progress message (or a machine status line with `--notice`). `--replace` edits
+  the turn's current single-event status line; a multi-part status is posted fresh
+  instead. Lease and room access are rechecked at dispatch and on every retry, so
+  a cancelled turn does not post after `!cancel`.
+- `signal task.json --phase sent_to_model` — report that the message reached the
+  model; the connector marks it with 👀. Returns the actual `{ marked }` outcome
+  (`false` when reactions are disabled or the event is synthetic). ⬜ marks the
+  delivered reply. Repeated signals are idempotent (a duplicate annotation is
+  treated as success).
 
 `reply` accepts one final response per task. Success means the response was saved;
 `status` becomes `delivered` after Matrix accepts every part. If the connection
